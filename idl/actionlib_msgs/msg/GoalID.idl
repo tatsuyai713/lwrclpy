@@ -1,0 +1,20 @@
+// generated from rosidl_adapter/resource/msg.idl.em
+// with input from actionlib_msgs/msg/GoalID.msg
+// generated code does not contain a copyright notice
+
+#ifndef __actionlib_msgs__msg__GoalID__idl
+#define __actionlib_msgs__msg__GoalID__idl
+
+#include "builtin_interfaces/msg/Time.idl"
+
+module actionlib_msgs {
+  module msg {
+    struct GoalID {
+      builtin_interfaces::msg::Time stamp;
+
+      string id;
+    };
+  };
+};
+
+#endif  // __actionlib_msgs__msg__GoalID__idl

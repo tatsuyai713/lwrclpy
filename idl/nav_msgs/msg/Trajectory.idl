@@ -1,0 +1,21 @@
+// generated from rosidl_adapter/resource/msg.idl.em
+// with input from nav_msgs/msg/Trajectory.msg
+// generated code does not contain a copyright notice
+
+#ifndef __nav_msgs__msg__Trajectory__idl
+#define __nav_msgs__msg__Trajectory__idl
+
+#include "nav_msgs/msg/TrajectoryPoint.idl"
+#include "std_msgs/msg/Header.idl"
+
+module nav_msgs {
+  module msg {
+    struct Trajectory {
+      std_msgs::msg::Header header;
+
+      sequence<nav_msgs::msg::TrajectoryPoint> points;
+    };
+  };
+};
+
+#endif  // __nav_msgs__msg__Trajectory__idl

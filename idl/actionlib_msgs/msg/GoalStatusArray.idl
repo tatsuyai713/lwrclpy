@@ -1,0 +1,21 @@
+// generated from rosidl_adapter/resource/msg.idl.em
+// with input from actionlib_msgs/msg/GoalStatusArray.msg
+// generated code does not contain a copyright notice
+
+#ifndef __actionlib_msgs__msg__GoalStatusArray__idl
+#define __actionlib_msgs__msg__GoalStatusArray__idl
+
+#include "actionlib_msgs/msg/GoalStatus.idl"
+#include "std_msgs/msg/Header.idl"
+
+module actionlib_msgs {
+  module msg {
+    struct GoalStatusArray {
+      std_msgs::msg::Header header;
+
+      sequence<actionlib_msgs::msg::GoalStatus> status_list;
+    };
+  };
+};
+
+#endif  // __actionlib_msgs__msg__GoalStatusArray__idl

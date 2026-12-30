@@ -1,0 +1,25 @@
+// generated from rosidl_adapter/resource/msg.idl.em
+// with input from geometry_msgs/msg/VelocityWithCovarianceStamped.msg
+// generated code does not contain a copyright notice
+
+#ifndef __geometry_msgs__msg__VelocityWithCovarianceStamped__idl
+#define __geometry_msgs__msg__VelocityWithCovarianceStamped__idl
+
+#include "geometry_msgs/msg/TwistWithCovariance.idl"
+#include "std_msgs/msg/Header.idl"
+
+module geometry_msgs {
+  module msg {
+    struct VelocityWithCovarianceStamped {
+      std_msgs::msg::Header header;
+
+      string body_frame_id;
+
+      string reference_frame_id;
+
+      geometry_msgs::msg::TwistWithCovariance velocity;
+    };
+  };
+};
+
+#endif  // __geometry_msgs__msg__VelocityWithCovarianceStamped__idl

@@ -182,6 +182,14 @@ New-Item -ItemType Directory -Path $incStageRoot -Force | Out-Null
 
 Write-Host "[INFO] Mirroring IDL tree to $genSrcRoot"
 Copy-DirectoryMirror (Join-Path $RosTypesRoot "src") $genSrcRoot
+$extraIdl = (Resolve-Path (Join-Path $PSScriptRoot "..\..\idl")).Path
+Get-ChildItem $extraIdl -Recurse -Filter "*.idl" -File | ForEach-Object {
+    $target = Join-Path $genSrcRoot $_.FullName.Substring($extraIdl.Length + 1)
+    if (-not (Test-Path $target)) {
+        New-Item -ItemType Directory -Path (Split-Path $target) -Force | Out-Null
+        Copy-Item $_.FullName $target
+    }
+}
 
 Get-ChildItem -Path $genSrcRoot -Filter "CMakeLists.txt" -Recurse -File |
     Where-Object {

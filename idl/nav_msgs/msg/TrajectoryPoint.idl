@@ -1,0 +1,30 @@
+// generated from rosidl_adapter/resource/msg.idl.em
+// with input from nav_msgs/msg/TrajectoryPoint.msg
+// generated code does not contain a copyright notice
+
+#ifndef __nav_msgs__msg__TrajectoryPoint__idl
+#define __nav_msgs__msg__TrajectoryPoint__idl
+
+#include "geometry_msgs/msg/Accel.idl"
+#include "geometry_msgs/msg/Pose.idl"
+#include "geometry_msgs/msg/Twist.idl"
+#include "geometry_msgs/msg/Wrench.idl"
+#include "std_msgs/msg/Header.idl"
+
+module nav_msgs {
+  module msg {
+    struct TrajectoryPoint {
+      std_msgs::msg::Header header;
+
+      geometry_msgs::msg::Pose pose;
+
+      geometry_msgs::msg::Twist velocity;
+
+      geometry_msgs::msg::Accel acceleration;
+
+      geometry_msgs::msg::Wrench effort;
+    };
+  };
+};
+
+#endif  // __nav_msgs__msg__TrajectoryPoint__idl

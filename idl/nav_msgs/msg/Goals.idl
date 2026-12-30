@@ -1,0 +1,21 @@
+// generated from rosidl_adapter/resource/msg.idl.em
+// with input from nav_msgs/msg/Goals.msg
+// generated code does not contain a copyright notice
+
+#ifndef __nav_msgs__msg__Goals__idl
+#define __nav_msgs__msg__Goals__idl
+
+#include "geometry_msgs/msg/PoseStamped.idl"
+#include "std_msgs/msg/Header.idl"
+
+module nav_msgs {
+  module msg {
+    struct Goals {
+      std_msgs::msg::Header header;
+
+      sequence<geometry_msgs::msg::PoseStamped> goals;
+    };
+  };
+};
+
+#endif  // __nav_msgs__msg__Goals__idl

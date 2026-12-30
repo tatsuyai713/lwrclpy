@@ -97,6 +97,7 @@ echo "[INFO] fastcdr_DIR=${FASTCDR_CMAKE_DIR}"
 # ===== Mirror the IDL tree into GEN_SRC_ROOT (structure-preserving) =====
 echo "[INFO] Mirroring IDL tree → ${GEN_SRC_ROOT}"
 rsync -a --delete "${ROS_TYPES_ROOT}/src/" "${GEN_SRC_ROOT}/"
+rsync -a --ignore-existing "${ROOT_DIR}/idl/" "${GEN_SRC_ROOT}/"
 
 # Workaround for reserved word 'FIXED' in gazebo_msgs: rename to '_FIXED' only in the mirrored copy
 mapfile -t GZ_IDLS < <(find "${GEN_SRC_ROOT}/gazebo_msgs" -type f -name "*.idl" 2>/dev/null || true)

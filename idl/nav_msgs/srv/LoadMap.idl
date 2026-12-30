@@ -1,0 +1,30 @@
+// generated from rosidl_adapter/resource/srv.idl.em
+// with input from nav_msgs/srv/LoadMap.srv
+// generated code does not contain a copyright notice
+
+#ifndef __nav_msgs__srv__LoadMap__idl
+#define __nav_msgs__srv__LoadMap__idl
+
+#include "nav_msgs/msg/OccupancyGrid.idl"
+
+module nav_msgs {
+  module srv {
+    struct LoadMap_Request {
+      string map_url;
+    };
+    module LoadMap_Response_Constants {
+      const uint8 RESULT_SUCCESS = 0;
+      const uint8 RESULT_MAP_DOES_NOT_EXIST = 1;
+      const uint8 RESULT_INVALID_MAP_DATA = 2;
+      const uint8 RESULT_INVALID_MAP_METADATA = 3;
+      const uint8 RESULT_UNDEFINED_FAILURE = 255;
+    };
+    struct LoadMap_Response {
+      nav_msgs::msg::OccupancyGrid _map;  // Escape the IDL keyword to expose the ROS field "map".
+
+      uint8 result;
+    };
+  };
+};
+
+#endif  // __nav_msgs__srv__LoadMap__idl

@@ -77,6 +77,7 @@ echo "[INFO] fastcdr_DIR=${FASTCDR_CMAKE_DIR}"
 # ===== Mirror IDL =====
 echo "[INFO] Mirroring IDL tree → ${GEN_SRC_ROOT}"
 rsync -a --delete "${ROS_TYPES_ROOT}/src/" "${GEN_SRC_ROOT}/"
+rsync -a --ignore-existing "${ROOT_DIR}/idl/" "${GEN_SRC_ROOT}/"
 
 # Drop upstream CMakeLists
 if find "${GEN_SRC_ROOT}" -mindepth 2 -maxdepth 2 -type f -name CMakeLists.txt -print | grep -q .; then
@@ -621,7 +622,7 @@ OUTDIRS=()
 tmp_list="$(mktemp)"
 find "${GEN_SRC_ROOT}" -type f -name "*.i" -print | while IFS= read -r p; do
   d="$(dirname "$p")"
-  [[ -f "${d}/CMakeLists.txt" ]] && echo "$d"
+  if [[ -f "${d}/CMakeLists.txt" ]]; then echo "$d"; fi
 done | sort -u > "${tmp_list}"
 while IFS= read -r d; do OUTDIRS+=("$d"); done < "${tmp_list}"
 rm -f "${tmp_list}"
