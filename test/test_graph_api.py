@@ -10,6 +10,36 @@ class GraphApiTest(unittest.TestCase):
         rclpy.init()
         self.addCleanup(rclpy.try_shutdown)
 
+    def test_destroy_subscription_in_own_callback(self):
+        import time
+        from std_msgs.msg import Int32
+
+        node = rclpy.create_node("release_reader")
+        self.addCleanup(node.destroy_node)
+        seen = []
+
+        def on_value(msg):
+            seen.append(int(msg.data))
+            node.destroy_subscription(sub)
+
+        async def on_async_value(msg):
+            on_value(msg)
+
+        for callback in (on_value, on_async_value):
+            seen.clear()
+            topic = callback.__name__
+            sub = node.create_subscription(Int32, topic, callback, 10)
+            pub = node.create_publisher(Int32, topic, 10)
+            deadline = time.monotonic() + 5
+            while not pub.get_subscription_count() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            pub.publish(Int32(data=17))
+            while not seen and time.monotonic() < deadline:
+                rclpy.spin_once(node, timeout_sec=0.1)
+            self.assertEqual(seen, [17])
+            self.assertIsNone(sub._reader)
+            self.assertEqual(sub._active_loans, 0)
+
     def test_scalar_topics_skip_buffer_endpoints(self):
         from std_msgs.msg import Int32, UInt8MultiArray
 

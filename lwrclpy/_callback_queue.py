@@ -3,6 +3,7 @@ import logging
 import os
 import queue
 import threading
+from collections import deque
 
 
 _logger = logging.getLogger(__name__)
@@ -17,10 +18,14 @@ class CallbackQueue:
                 maxsize = 0
         self._drop_policy = drop_policy or os.environ.get("LWRCLPY_CALLBACK_QUEUE_DROP_POLICY", "drop_oldest")
         self._drop_count = 0
-        self._bounded = int(maxsize) > 0
-        self._queue = queue.Queue(maxsize=max(1, int(maxsize))) if self._bounded else queue.SimpleQueue()
+        self._maxsize = max(0, int(maxsize))
         self._closed = False
         self._lock = threading.Lock()
+        if self._maxsize:
+            self._queue = deque()
+            self._ready = threading.Condition(self._lock)
+        else:
+            self._queue = queue.SimpleQueue()
         self._stop = object()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -29,20 +34,27 @@ class CallbackQueue:
         """Return the rejected or evicted entry, if any."""
         if self._closed:
             return item
-        try:
-            self._queue.put_nowait(item)
+        if not self._maxsize:
+            self._queue.put(item)
             return None
-        except queue.Full:
+        # Use the same lock for checking capacity, eviction and consumption.
+        # A consumer cannot remove an item between the full check and a drop.
+        dropped = None
+        if len(self._queue) >= self._maxsize:
+            self._drop_count += 1
             if item is not self._stop and self._drop_policy == "drop_newest":
-                self._drop_count += 1
                 return item
-            try:
-                dropped = self._queue.get_nowait()
-                self._drop_count += 1
-            except queue.Empty:
-                dropped = None  # The consumer already made room.
-            self._queue.put_nowait(item)
-            return dropped
+            dropped = self._queue.popleft()
+        self._queue.append(item)
+        if len(self._queue) == 1:
+            self._ready.notify()
+        return dropped
+
+    def _get_bounded(self):
+        with self._ready:
+            while not self._queue:
+                self._ready.wait()
+            return self._queue.popleft()
 
     @staticmethod
     def _notify_dropped(item):
@@ -71,7 +83,8 @@ class CallbackQueue:
             self._thread.join(timeout=0.2)
 
     def _run(self):
-        for item in iter(self._queue.get, self._stop):
+        get = self._get_bounded if self._maxsize else self._queue.get
+        for item in iter(get, self._stop):
             callback, msg = item
             try:
                 if msg is None:

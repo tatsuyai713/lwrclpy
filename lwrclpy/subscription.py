@@ -4,6 +4,7 @@
 # Supports zero-copy with Fast DDS data sharing where compatible.
 
 from __future__ import annotations
+from contextvars import ContextVar
 from typing import Optional, List, Tuple, Any, Iterator
 import inspect
 import fastdds  # type: ignore
@@ -31,6 +32,10 @@ _logger = logging.getLogger(__name__)
 
 _MAX_CALLBACKS_PER_DRAIN = env_int("LWRCLPY_MAX_CALLBACKS_PER_DRAIN", 16, minimum=1)
 _SKIP_SAMPLE = object()
+# run_coroutine transfers the current context to the asyncio worker thread.
+_loan_callbacks = ContextVar("lwrclpy_loan_callbacks", default=())
+_NO_DATA = getattr(fastdds, "RETCODE_NO_DATA", None)
+_OK = getattr(fastdds, "RETCODE_OK", 0)
 _LEAKED_NATIVE_LOANS: List[Any] = []
 _LEAKED_NATIVE_LOANS_LOCK = threading.Lock()
 
@@ -570,6 +575,9 @@ class _ReaderListener(fastdds.DataReaderListener):
         self._batch_callback = bool(batch_callback)
         self._batch_size = max(1, int(batch_size or _MAX_CALLBACKS_PER_DRAIN))
         self._content_filter_predicate = content_filter_predicate
+        # All native takes are serialized by the subscription's reader lock.
+        self._unused_sample = None
+        self._unused_info = None
 
     def close(self) -> None:
         with self._pending_lock:
@@ -613,23 +621,37 @@ class _ReaderListener(fastdds.DataReaderListener):
         """Called when subscription matches/unmatches with a publisher."""
         pass
 
-    def _read_or_take_one_from_reader(self, reader, *, include_message_info: bool):
-        info = fastdds.SampleInfo()
-        data = self._msg_ctor()
-        method = getattr(reader, "take_next_sample", None)
-        if method is None:
-            return None
+    def _take_one_from_reader(self, reader, include_message_info=True):
+        data = self._unused_sample
+        info = self._unused_info
+        if data is None:
+            data = self._msg_ctor()
+        else:
+            self._unused_sample = None
+        if info is None:
+            info = fastdds.SampleInfo()
+        else:
+            self._unused_info = None
 
         try:
-            rc = method(data, info)
+            rc = reader.take_next_sample(data, info)
         except TypeError:
-            rc = method(info, data)
+            rc = reader.take_next_sample(info, data)
         except Exception:
             return None
 
-        if not _retcode_is_ok(rc, none_is_ok=True):
+        # An empty read leaves both output objects unpublished. Keep them
+        # for the next poll rather than allocating two SWIG wrappers per miss.
+        if type(rc) is int:
+            if rc == _NO_DATA:
+                self._unused_sample = data
+                self._unused_info = info
+                return None
+            if rc != _OK:
+                return None
+        elif not _retcode_is_ok(rc, none_is_ok=True):
             return None
-        if not bool(_sample_info_attr(info, "valid_data", True)):
+        if not _sample_info_attr(info, "valid_data", True):
             return _SKIP_SAMPLE
 
         expose_fn = self._expose_fn
@@ -638,26 +660,24 @@ class _ReaderListener(fastdds.DataReaderListener):
                 expose_fn(data)
             except Exception:
                 pass
-        self._attach_cuda_ipc(data, info)
-        msg_info = MessageInfo(info) if include_message_info else None
-        return data, msg_info
+        if self._cuda_attach_fn is not None:
+            self._attach_cuda_ipc(data, info)
+        elif not include_message_info:
+            # The callback and any stored MessageInfo must never share
+            # mutable sample metadata with a subsequent take.
+            self._unused_info = info
+        return data, MessageInfo(info) if include_message_info else None
 
     def _read_many_from_reader(self, reader, max_count: int):
         results = []
         for _ in range(max_count):
-            result = self._read_one_from_reader(reader)
+            result = self._take_one_from_reader(reader, self._with_message_info)
             if result is None:
                 return results, False
             if result is _SKIP_SAMPLE:
                 continue
             results.append(result)
         return results, True
-
-    def _take_one_from_reader(self, reader):
-        return self._read_or_take_one_from_reader(reader, include_message_info=True)
-
-    def _read_one_from_reader(self, reader):
-        return self._read_or_take_one_from_reader(reader, include_message_info=self._with_message_info)
 
     def _loaned_take_one_from_reader(self, reader):
         loan_cls = self._loaned_samples_cls
@@ -729,12 +749,17 @@ class _ReaderListener(fastdds.DataReaderListener):
 
     def _invoke_user_callback(self, data, msg_info):
         self._delivered_message_count += len(data) if self._batch_callback else 1
-        if self._with_message_info:
-            result = self._user_cb(data, msg_info)
-        else:
-            result = self._user_cb(data)
-        if inspect.iscoroutine(result):
-            run_coroutine(result)
+        token = _loan_callbacks.set((*_loan_callbacks.get(), self)) if self._auto_loan_receive else None
+        try:
+            if self._with_message_info:
+                result = self._user_cb(data, msg_info)
+            else:
+                result = self._user_cb(data)
+            if inspect.iscoroutine(result):
+                run_coroutine(result)
+        finally:
+            if token is not None:
+                _loan_callbacks.reset(token)
 
     def _matches_filter(self, data):
         predicate = self._content_filter_predicate
@@ -818,6 +843,7 @@ class _ReaderListener(fastdds.DataReaderListener):
         if self._is_closed():
             return
         hit_drain_limit = False
+        single = None
         try:
             if self._batch_callback:
                 limit = min(_MAX_CALLBACKS_PER_DRAIN, self._batch_size)
@@ -831,14 +857,19 @@ class _ReaderListener(fastdds.DataReaderListener):
                 self._enqueue_user_batch_callback(items)
             else:
                 if self._auto_loan_receive:
-                    for _ in range(_MAX_CALLBACKS_PER_DRAIN):
+                    for index in range(_MAX_CALLBACKS_PER_DRAIN):
                         result = self._loaned_take_one_from_reader(reader)
                         if result is None:
                             break
                         if result is _SKIP_SAMPLE:
                             continue
-                        data, msg_info, loaned = result
-                        self._enqueue_user_callback(data, msg_info, loaned)
+                        if index == 0:
+                            single = result
+                            continue
+                        if single is not None:
+                            self._enqueue_user_callback(*single)
+                            single = None
+                        self._enqueue_user_callback(*result)
                     else:
                         hit_drain_limit = True
                 else:
@@ -847,8 +878,13 @@ class _ReaderListener(fastdds.DataReaderListener):
                             items, hit_drain_limit = self._read_many_from_reader(reader, _MAX_CALLBACKS_PER_DRAIN)
                     else:
                         items, hit_drain_limit = self._read_many_from_reader(reader, _MAX_CALLBACKS_PER_DRAIN)
-                    for data, msg_info in items:
-                        self._enqueue_user_callback(data, msg_info, None)
+                    # The drain already runs under the subscription's executor
+                    # and callback group. A single sample needs no second task.
+                    if len(items) == 1 and not hit_drain_limit:
+                        single = items[0]
+                    else:
+                        for data, msg_info in items:
+                            self._enqueue_user_callback(data, msg_info, None)
         finally:
             schedule_again = False
             with self._pending_lock:
@@ -861,7 +897,24 @@ class _ReaderListener(fastdds.DataReaderListener):
                 else:
                     self._callback_pending = False
             if schedule_again:
-                self._enqueue_drain(reader)
+                try:
+                    if single is not None:
+                        self._enqueue_user_callback(*single)
+                finally:
+                    self._enqueue_drain(reader)
+                single = None
+
+        # Release all reader and scheduling locks before calling user code.
+        # This also allows a reentrant callback to receive another sample.
+        if single is not None:
+            data, info = single[:2]
+            try:
+                if not self._is_closed() and self._matches_filter(data):
+                    self._enqueued_callback_count += 1
+                    self._invoke_user_callback(data, info)
+            finally:
+                if len(single) == 3:
+                    single[2].return_loan()
 
     def _enqueue_drain(self, reader):
         def drain_task(_msg=None, listener=self, reader=reader):
@@ -946,6 +999,7 @@ class Subscription:
         self._state_lock = threading.Lock()
         self._no_active_loans = threading.Condition(self._state_lock)
         self._active_loans = 0
+        self._defer_reader_delete = False
         self._active_loan_objects = weakref.WeakSet()
         self._destroy_loan_timeout = float(os.environ.get("LWRCLPY_DESTROY_LOAN_TIMEOUT", "1.0"))
 
@@ -1037,6 +1091,11 @@ class Subscription:
                 self._active_loans -= 1
             if self._active_loans == 0:
                 self._no_active_loans.notify_all()
+            cleanup = self._active_loans == 0 and self._defer_reader_delete
+            if cleanup:
+                self._defer_reader_delete = False
+        if cleanup:
+            self._delete_reader()
 
     def _activate_loaned_samples(self, loaned: _LoanedSamples) -> _LoanedSamples:
         self._register_loan()
@@ -1183,22 +1242,31 @@ class Subscription:
         with self._reader_lock:
             if self._destroyed or self._reader is None:
                 return []
+            listener = self._listener
             for _ in range(max_count):
-                result = self._listener._take_one_from_reader(self._reader)
+                result = listener._take_one_from_reader(self._reader)
                 if result is None:
                     break
                 if result is _SKIP_SAMPLE:
                     continue
-                if self._listener._matches_filter(result[0]):
+                if listener._content_filter_predicate is None or listener._matches_filter(result[0]):
                     results.append(result)
-        self._take_count += len(results)
-        
+            self._take_count += len(results)
         return results
 
     def take_one(self) -> Optional[Tuple[Any, MessageInfo]]:
-        """Take a single message. Returns (message, info) or None."""
-        results = self.take(1)
-        return results[0] if results else None
+        """Take one sample without building a one-element list."""
+        with self._reader_lock:
+            if self._destroyed or self._reader is None:
+                return None
+            listener = self._listener
+            result = listener._take_one_from_reader(self._reader)
+            if result is None or result is _SKIP_SAMPLE:
+                return None
+            if listener._content_filter_predicate is not None and not listener._matches_filter(result[0]):
+                return None
+            self._take_count += 1
+            return result
 
     @property
     def _loaned_samples_cls(self):
@@ -1322,6 +1390,11 @@ class Subscription:
                 close()
 
         with self._state_lock:
+            if self._active_loans and listener in _loan_callbacks.get():
+                # The current callback returns its loan in finally. Waiting here
+                # would block that return and leak the reader on timeout.
+                self._defer_reader_delete = True
+                return
             deadline = time.monotonic() + max(0.0, self._destroy_loan_timeout)
             while self._active_loans > 0:
                 remaining = deadline - time.monotonic()
@@ -1345,6 +1418,9 @@ class Subscription:
                 self._no_active_loans.notify_all()
                 return
 
+        self._delete_reader()
+
+    def _delete_reader(self):
         with self._reader_lock:
             reader = self._reader
             subscriber = self._subscriber

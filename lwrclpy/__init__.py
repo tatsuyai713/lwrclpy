@@ -54,14 +54,38 @@ from .timer import create_timer, Timer
 from . import timer
 from .client import Client
 from .service import Service
-from .action import ActionServer, ActionClient, GoalResponse, CancelResponse
 from .future import Future
 from .clock import Clock, ClockType, Time
 from .duration import Duration
 from .subscription import MessageInfo
-from .buffers import RosidlBuffer, sequence_buffer, data_buffer
-from .cuda_ipc import CudaIpcBuffer, CudaIpcMetadata, get_cuda_buffer
-from .shared_memory import SharedMemoryBuffer, SharedMemoryMetadata, get_shared_memory_buffer
+
+# Scalar-only nodes do not need action message libraries, IPC, or the
+# multiprocessing resource tracker. Preserve both root exports and modules.
+_OPTIONAL_MODULES = {
+    "action": ("ActionServer", "ActionClient", "GoalResponse", "CancelResponse"),
+    "buffers": ("RosidlBuffer", "sequence_buffer", "data_buffer"),
+    "cuda_ipc": ("CudaIpcBuffer", "CudaIpcMetadata", "get_cuda_buffer"),
+    "shared_memory": ("SharedMemoryBuffer", "SharedMemoryMetadata", "get_shared_memory_buffer"),
+}
+_LAZY_EXPORTS = {name: module for module, names in _OPTIONAL_MODULES.items() for name in names}
+
+
+def __getattr__(name):
+    from importlib import import_module
+
+    if name in _OPTIONAL_MODULES:
+        return import_module(f".{name}", __name__)
+    module = _LAZY_EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(f".{module}", __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()).union(_OPTIONAL_MODULES, _LAZY_EXPORTS))
+
 
 if os.environ.get("LWRCLPY_EAGER_SERVICE_ALIASES") == "1":
     try:

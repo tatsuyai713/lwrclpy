@@ -52,6 +52,10 @@ def _swig_vector_len(value) -> int | None:
 
 
 def _buffer_view(value):
+    if type(value) in (str, int, float, bool):
+        return None
+    if type(value) in (bytes, bytearray):
+        return memoryview(value)
     lwrclpy_memoryview = getattr(value, "_lwrclpy_memoryview", None)
     if callable(lwrclpy_memoryview):
         try:
@@ -417,6 +421,9 @@ def _get_value(src, name):
             v = inst_dict[name]
             if not callable(v):
                 return v
+            if (type(v) is _ValueProxy and f"_lwrclpy_{name}_memoryview" not in inst_dict
+                    and f"_lwrclpy_{name}_bytes" not in inst_dict):
+                return v()
     except Exception:
         pass
     fast_value = _message_field_memoryview(src, name)
@@ -709,6 +716,16 @@ def clone_message(msg, msg_ctor):
         val = _get_value(msg, name)
         if val is None:
             continue
+        if type(val) in (str, int, float, bool):
+            _assign_required(clone, name, val)
+            continue
+        # Exposed fields may still contain unmodified native submessages.
+        # Copy them without trying incompatible buffer and iterable protocols.
+        if hasattr(type(val), "__swig_destroy__") and not hasattr(type(val), "__iter__"):
+            nested = _native_copy(val, type(val))
+            if nested is not None:
+                _assign_required(clone, name, nested)
+                continue
         view = _buffer_view(val)
         if view is not None and _assign(clone, name, view):
             continue

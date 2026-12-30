@@ -17,6 +17,20 @@ from lwrclpy.shared_memory import (
 
 
 class ContextTests(unittest.TestCase):
+    def test_sample_record_creation_and_collision(self):
+        from lwrclpy.shared_memory import _write_sample_metadata
+
+        metadata = SharedMemoryMetadata("rt/data", "data", "t", "block", 4, os.getpid(), 1)
+        with tempfile.TemporaryDirectory() as tmp, patch("tempfile.gettempdir", return_value=tmp):
+            with patch("os.replace", wraps=os.replace) as replace:
+                path = _write_sample_metadata(metadata, 42, "sample1", metadata.to_json())
+                replace.assert_not_called()
+                metadata.token = "next"
+                _write_sample_metadata(metadata, 42, "sample1", metadata.to_json())
+                replace.assert_called_once()
+            with open(path, encoding="utf-8") as record:
+                self.assertEqual(SharedMemoryMetadata.from_json(record.read()), metadata)
+
     def test_default_and_explicit(self):
         default = rclpy.get_default_context()
         self.assertIs(SingleThreadedExecutor().context, default)

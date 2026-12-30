@@ -204,6 +204,33 @@ def _write_metadata(metadata, domain_id, filename, serialized):
     return path
 
 
+def _write_sample_metadata(metadata, domain_id, key, serialized):
+    # The main DDS sample carrying this unique key is sent only once the
+    # record is closed. No reader can see a partial record for a new key.
+    directory = _metadata_dir(metadata.topic, domain_id)
+    filename = f"sample-{key}.json"
+    path = os.path.join(directory, filename)
+    try:
+        try:
+            stream = open(path, "xb")
+        except FileNotFoundError:
+            os.makedirs(directory, exist_ok=True)
+            stream = open(path, "xb")
+    except FileExistsError:
+        # A previous writer may have left a record behind after a crash.
+        return _write_metadata(metadata, domain_id, filename, serialized)
+    try:
+        with stream:
+            stream.write(serialized.encode("utf-8"))
+    except BaseException:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    return path
+
+
 def write_latest_metadata(metadata: SharedMemoryMetadata, *, domain_id: int = 0) -> None:
     _write_metadata(metadata, domain_id, f"{_sanitize_topic_name(metadata.field)}.json", metadata.to_json())
 
@@ -417,7 +444,7 @@ class SharedMemoryAllocation:
 
     def bind_sample(self, params, domain_id, serialized):
         key = sample_key(params.sample_identity())
-        self._record = _write_metadata(self.metadata, domain_id, f"sample-{key}.json", serialized)
+        self._record = _write_sample_metadata(self.metadata, domain_id, key, serialized)
         # Keep the owner of the borrowed SampleIdentity alive through write().
         self.params = params
 

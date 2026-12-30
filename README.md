@@ -52,14 +52,26 @@ lwrclpy reimplements the "rclpy" API (ROS 2's Python client library) on top of F
 | **Component Nodes** | ❌ Not supported | ✅ | Planned for future |
 | **ros2 CLI** | ❌ Not needed | ✅ | lwrclpy doesn't require CLI |
 
-### Performance Characteristics
+### Performance measurements
 
-| Metric | lwrclpy | rclpy | Notes |
-|--------|---------|-------|-------|
-| **Startup Time** | ⚡ Fast | 🐢 Slower | No ROS 2 middleware layer |
-| **Memory Usage** | 📉 Low | 📈 Higher | Minimal dependencies |
-| **Zero-Copy** | ✅ Fast DDS DataSharing | ⚠️ rmw-dependent, no rclpy loan API | Effective for large messages without changing app code |
-| **Latency** | ⚡ Low | ⚡ Low | Same (same DDS foundation) |
+We sent one `std_msgs/Int32` at a time within a single process and measured from just before `publish()` to callback entry. **With default CPU affinity, median latency was 44.33 µs for lwrclpy and 116.29 µs for ROS 2 Jazzy rclpy.**
+
+| CPU affinity | Implementation | p50 (µs) | p95 (µs) | p99 (µs) | CPU (µs/message) | RSS (MiB) | Setup (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Default | **lwrclpy** | 44.33 | 127.25 | 271.83 | 72.17 | 57.51 | 193.44 |
+| Default | lwrclpy `9f79830` | 60.33 | 204.92 | 386.50 | 97.18 | 61.07 | 190.86 |
+| Default | rclpy Jazzy | 116.29 | 355.00 | 560.08 | 162.01 | 62.48 | 253.77 |
+| 1 vCPU | **lwrclpy** | 46.25 | 121.88 | 260.17 | 73.26 | 57.51 | 160.43 |
+| 1 vCPU | lwrclpy `9f79830` | 57.00 | 167.33 | 314.71 | 91.62 | 61.07 | 166.42 |
+| 1 vCPU | rclpy Jazzy | 106.25 | 335.92 | 588.42 | 157.30 | 62.49 | 259.63 |
+
+- Each configuration ran in five fresh processes. Each run checked all values in 3,000 timed exchanges after 300 warm-ups. Entries are medians of the five per-run statistics. The p99 column gives the 99th percentile of latency.
+- CPU time is the process-wide average per exchange, including message construction and validation. RSS is resident memory after warm-up. Setup runs from Python module imports through endpoint creation, excluding the wait for discovery.
+- We used Docker on Apple M4 (Linux arm64, 10 vCPUs, Python 3.12.3), `SingleThreadedExecutor` and QoS depth 10. The pinned runs used only virtual CPU 3. ROS 2 used `rclpy` 7.1.13 and `rmw_fastrtps_cpp` 8.4.6. Both lwrclpy versions used the v0.6.2 native libraries and generated types.
+- With default CPU affinity, setup took 2.58 ms longer than in `9f79830`.
+- These results cover small messages on one node. Host load affects tail latency in particular. Separate processes, network transport and large images require their own measurements.
+
+[All 30 runs (CSV)](test/benchmark_rclpy_results.csv) · [Benchmark code](test/benchmark_rclpy.py) · [Reproduction steps](test/README.md#rclpy-comparison)
 
 ### Tested Environments
 

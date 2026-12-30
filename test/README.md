@@ -47,6 +47,40 @@ Run `python3 examples/services/set_bool/server.py` in one terminal and
 responses with alternating True and False flags. This profile only configures
 discovery. Close the test terminals to discard the environment overrides.
 
+## rclpy comparison
+
+The [comparison driver](compare_rclpy_docker.sh) runs the same public API
+benchmark with the current checkout, commit `9f79830`, and ROS 2 Jazzy.
+It needs Docker with virtual CPU 3 available and a local Git history that
+includes that commit. Run from the repository root. Download the trusted
+[Linux wheel from v0.6.2](https://github.com/tatsuyai713/lwrclpy/releases/tag/v0.6.2)
+for CPython 3.12 matching the container architecture. The recorded run used
+the aarch64 wheel.
+
+```bash
+bash test/compare_rclpy_docker.sh /path/to/lwrclpy-0.6.2-cp312-cp312-linux_aarch64.whl > comparison.log
+```
+
+The driver pins the ROS image by digest, precompiles the Python sources and
+runs with external networking disabled. It tests CPU 3 first and then the
+default CPU affinity. Each pair of lines identifies the configuration and
+reports JSON for one process. The labels `src`, `pre`, and `ros` correspond
+to `lwrclpy`, `9f79830`, and `rclpy-jazzy` in the
+[recorded data](benchmark_rclpy_results.csv). Compute the median of each
+column by affinity and variant, dividing RSS in KiB by 1024 for MiB.
+
+For a single run, use one command per isolated environment. Use an absolute
+script path from outside this checkout for ROS 2, without the local rclpy
+shim on PYTHONPATH. The benchmark checks which implementation was loaded.
+
+```bash
+# In the ROS 2 Jazzy environment
+RMW_IMPLEMENTATION=rmw_fastrtps_cpp python3 /path/to/test/benchmark_rclpy.py --expect rclpy --count 3000
+
+# In the lwrclpy environment, from the repository root
+PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" python3 test/benchmark_rclpy.py --expect lwrclpy --count 3000
+```
+
 ## Publish and receive benchmark
 
 Run from the repository root with the same environment as the regression tests.

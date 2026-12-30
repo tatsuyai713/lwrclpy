@@ -1,6 +1,8 @@
 from types import ModuleType
 import inspect
 
+from .message_utils import _assign
+
 
 class _ScalarField:
     """Keep the generated getter/setter callable alongside numeric or text access."""
@@ -117,6 +119,13 @@ def _patch_message_class(cls):
     except Exception:
         pass
 
+    simple_fields = frozenset(simple_fields)
+    time_fields = {}
+    if cls_name in ("Time", "Duration") and cls.__module__.startswith("builtin_interfaces.msg"):
+        for field in ("sec", "nanosec"):
+            if field in simple_fields and callable(getattr(cls, field, None)):
+                time_fields[field] = getattr(cls, field)
+                setattr(cls, field, _time_property(time_fields[field]))
     parameter_arrays = set()
     if cls_name == "ParameterValue" and cls.__module__.startswith("rcl_interfaces."):
         from .parameters import ParameterType, _VALUE_FIELDS, _parameter_array_accessor
@@ -138,6 +147,11 @@ def _patch_message_class(cls):
         raise AttributeError(name)
 
     def __setattr__(self, name, value):
+        if name in time_fields:
+            # Reading the property first would allocate a scalar wrapper
+            # around a value that is about to be replaced.
+            time_fields[name](self, value)
+            return
         if name in parameter_arrays:
             # Invalid typed data must not fall through to a Python attribute
             # shadowing different contents in the native ParameterValue.
@@ -147,11 +161,8 @@ def _patch_message_class(cls):
             try:
                 attr = object.__getattribute__(self, name)
                 if callable(attr):
-                    try:
-                        attr(value)
-                        return
-                    except Exception:
-                        pass
+                    attr(value)
+                    return
             except Exception:
                 pass
         object.__setattr__(self, name, value)
@@ -161,10 +172,6 @@ def _patch_message_class(cls):
         cls.__getattr__ = __getattr__
     if "__setattr__" not in cls.__dict__:
         cls.__setattr__ = __setattr__
-    if cls_name in ("Time", "Duration") and cls.__module__.startswith("builtin_interfaces.msg"):
-        for field in ("sec", "nanosec"):
-            if field in simple_fields and callable(getattr(cls, field, None)):
-                setattr(cls, field, _time_property(getattr(cls, field)))
     setattr(cls, "__lwrclpy_attr_patched__", True)
 
 
@@ -223,6 +230,13 @@ def install_message_import_hook():
     def _lwrclpy_import(name, globals=None, locals=None, fromlist=(), level=0):
         module = original_import(name, globals, locals, fromlist, level)
         try:
+            if fromlist and name.endswith((".msg", ".srv")):
+                # Re-importing an already patched class should not walk the
+                # entire package. A new or replaced class still triggers a scan.
+                namespace = vars(module)
+                if all(getattr(namespace.get(key), "__lwrclpy_kwargs_patched__", False)
+                       for key in fromlist):
+                    return module
             package = name.partition(".")[0]
             # Skip unrelated imports without allocating a set of every name
             # in fromlist. Generated classes can also be imported by submodule.
@@ -259,6 +273,10 @@ def _patch_kwargs_init(cls, *, service=False):
     if not callable(_orig_init):
         return
 
+    direct_fields = getattr(cls, "__lwrclpy_parameter_arrays__", ())
+    if cls.__name__ in ("Time", "Duration") and cls.__module__.startswith("builtin_interfaces.msg"):
+        direct_fields = ("sec", "nanosec")
+
     def _patched_init(self, *args, **kwargs):
         if service:
             _orig_init(self, *args)
@@ -279,9 +297,8 @@ def _patch_kwargs_init(cls, *, service=False):
                 pass
         if not kwargs:
             return
-        from .message_utils import _assign  # local import to avoid cycles
         for k, v in kwargs.items():
-            if k in getattr(cls, "__lwrclpy_parameter_arrays__", ()):
+            if k in direct_fields:
                 setattr(self, k, v)
                 continue
             try:

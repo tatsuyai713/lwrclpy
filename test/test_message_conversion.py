@@ -1,4 +1,6 @@
 """Conversion regressions for native copy and cached field exposure."""
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -11,6 +13,22 @@ from lwrclpy.message_utils import clone_message, expose_callable_fields
 
 
 class MessageConversionTests(unittest.TestCase):
+    def test_optional_exports_load_on_demand(self):
+        subprocess.run([sys.executable, "-c", """
+import sys
+import rclpy
+import lwrclpy
+from std_msgs.msg import Int32
+assert "lwrclpy.action" not in sys.modules
+assert "lwrclpy.shared_memory" not in sys.modules
+assert "lwrclpy.cuda_ipc" not in sys.modules
+assert set(lwrclpy.__all__) <= set(dir(lwrclpy))
+from lwrclpy import ActionClient, get_shared_memory_buffer, CudaIpcBuffer
+assert ActionClient is lwrclpy.action.ActionClient
+assert get_shared_memory_buffer is lwrclpy.shared_memory.get_shared_memory_buffer
+assert CudaIpcBuffer is lwrclpy.cuda_ipc.CudaIpcBuffer
+"""], check=True, timeout=60)
+
     def test_native_copy_is_independent(self):
         source = Odometry()
         source.child_frame_id("camera")
