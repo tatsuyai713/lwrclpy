@@ -22,21 +22,36 @@ class Duration:
 
     def to_msg(self):
         """Convert to builtin_interfaces/Duration message."""
-        try:
-            from builtin_interfaces.msg import Duration as DurationMsg  # type: ignore
+        from builtin_interfaces.msg import Duration as DurationMsg
 
-            msg = DurationMsg()
-            msg.sec = self._nanoseconds // 1_000_000_000
-            msg.nanosec = self._nanoseconds % 1_000_000_000
-            return msg
-        except Exception:
-            return None
+        sec, nanosec = divmod(self._nanoseconds, 1_000_000_000)
+        if not -(2**31) <= sec < 2**31:
+            raise OverflowError("Seconds are outside the builtin_interfaces int32 range")
+        msg = DurationMsg()
+        for field, value in (("sec", sec), ("nanosec", nanosec)):
+            accessor = getattr(msg, field)
+            if callable(accessor):
+                accessor(value)
+            else:
+                setattr(msg, field, value)
+        return msg
 
     @classmethod
     def from_msg(cls, msg) -> "Duration":
         """Create Duration from builtin_interfaces/Duration message."""
-        sec = getattr(msg, "sec", 0)
-        nanosec = getattr(msg, "nanosec", 0)
+        from builtin_interfaces.msg import Duration as DurationMsg
+
+        # A nested SWIG message may be registered by another generated module.
+        if not isinstance(msg, DurationMsg) and not (
+            type(msg).__name__ == "Duration" and hasattr(msg, "this")
+        ):
+            raise TypeError("Expected a builtin_interfaces.msg.Duration message")
+        sec = msg.sec
+        nanosec = msg.nanosec
+        if callable(sec):
+            sec = sec()
+        if callable(nanosec):
+            nanosec = nanosec()
         return cls(seconds=sec, nanoseconds=nanosec)
 
     def __eq__(self, other):

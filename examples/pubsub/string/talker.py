@@ -20,6 +20,8 @@ def main():
             print(f"[send] {msg.data}")
             i += 1
             rate.sleep()
+    except KeyboardInterrupt:
+        pass
     finally:
         node.destroy_node()
         rclpy.shutdown()

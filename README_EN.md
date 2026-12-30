@@ -255,6 +255,17 @@ node.destroy_node()
 rclpy.shutdown()
 ```
 
+### Migrating existing code
+
+- For a separate domain, pass an initialized context to `rclpy.create_node("camera", context=ctx)`. Calling `ctx.shutdown()` also destroys nodes in that context.
+- Annotate a timer callback argument with `rclpy.timer.TimerInfo` to receive expected and actual call times.
+- Catch `TimeoutError` when using `Client.call(request, timeout_sec=1.0)`. Legacy servers that omit request IDs can cause `RuntimeError` when replies are ambiguous.
+- Upgrade both endpoints together for shared memory and CUDA IPC. Metadata topic names for nested topics have changed, and shared memory records are now scoped by domain.
+- With Fast DDS `WriteParams`, shared memory uses DDS sample IDs. Both processes must share a temporary directory. Set `LWRCLPY_SHM_KEEPALIVE` (default 32) to cover the largest expected backlog. If the publisher releases a block before receipt, its metadata-only message arrives with an empty payload field.
+- Specify the timer period in seconds. Both `time_since_last_call()` and `time_until_next_call()` return nanoseconds. A canceled timer returns `None` from `time_until_next_call()`.
+- Use `sec, nsec = stamp.seconds_nanoseconds()`. Comparing or subtracting times from different clock types raises `TypeError`.
+- `declare_parameters("cam", [("gain", 1)])` declares `cam.gain`. Duplicate declarations and type changes to statically typed parameters are rejected.
+
 ### Action Server / Client
 
 ```python

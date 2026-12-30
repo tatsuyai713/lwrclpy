@@ -583,6 +583,7 @@ packages = find:
 python_requires = >=3.8
 install_requires =
     pywin32
+    pyyaml
 include_package_data = True
 zip_safe = False
 

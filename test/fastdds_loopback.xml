@@ -1,0 +1,7 @@
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <participant profile_name="local_test" is_default_profile="true">
+    <rtps><builtin><initialPeersList>
+      <locator><udpv4><address>127.0.0.1</address></udpv4></locator>
+    </initialPeersList></builtin></rtps>
+  </participant>
+</profiles>

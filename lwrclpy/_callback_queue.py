@@ -25,48 +25,48 @@ class CallbackQueue:
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
-    def enqueue(self, callback, msg):
-        item = (callback, msg)
-        with self._lock:
-            if self._closed:
-                return
-            if not self._bounded:
-                self._queue.put(item)
-                return
-            try:
-                self._queue.put_nowait(item)
-            except queue.Full:
+    def _put_locked(self, item):
+        """Return the rejected or evicted entry, if any."""
+        if self._closed:
+            return item
+        try:
+            self._queue.put_nowait(item)
+            return None
+        except queue.Full:
+            if item is not self._stop and self._drop_policy == "drop_newest":
                 self._drop_count += 1
-                if self._drop_policy == "drop_newest":
-                    return
+                return item
+            try:
+                dropped = self._queue.get_nowait()
+                self._drop_count += 1
+            except queue.Empty:
+                dropped = None  # The consumer already made room.
+            self._queue.put_nowait(item)
+            return dropped
+
+    @staticmethod
+    def _notify_dropped(item):
+        # Drop hooks can release DDS loans or re-enter the queue.
+        if item is not None:
+            hook = getattr(item[0], "_lwrclpy_on_dropped", None)
+            if callable(hook):
                 try:
-                    self._queue.get_nowait()
-                except queue.Empty:
-                    pass
-                try:
-                    self._queue.put_nowait(item)
-                except queue.Full:
-                    pass
+                    hook()
+                except (Exception, asyncio.CancelledError):
+                    _logger.exception("Callback queue drop hook failed")
+
+    def enqueue(self, callback, msg):
+        with self._lock:
+            dropped = self._put_locked((callback, msg))
+        self._notify_dropped(dropped)
 
     def close(self):
         with self._lock:
             if self._closed:
                 return
+            dropped = self._put_locked(self._stop)
             self._closed = True
-            if not self._bounded:
-                self._queue.put(self._stop)
-            else:
-                try:
-                    self._queue.put_nowait(self._stop)
-                except queue.Full:
-                    try:
-                        self._queue.get_nowait()
-                    except queue.Empty:
-                        pass
-                    try:
-                        self._queue.put_nowait(self._stop)
-                    except queue.Full:
-                        pass
+        self._notify_dropped(dropped)
         if threading.current_thread() is not self._thread:
             self._thread.join(timeout=0.2)
 
@@ -80,6 +80,9 @@ class CallbackQueue:
                     callback(msg)
             except (Exception, asyncio.CancelledError):
                 _logger.exception("Unhandled exception in callback queue")
+            finally:
+                # Do not keep the last message alive while blocked on get().
+                del item, callback, msg
 
     @property
     def drop_count(self) -> int:

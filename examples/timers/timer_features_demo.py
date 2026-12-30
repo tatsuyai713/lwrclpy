@@ -31,7 +31,7 @@ def main():
         
         # Access timer properties (timer variable captured from outer scope)
         call_count = timer.call_count
-        time_since_last = timer.time_since_last_call()
+        time_since_last = timer.time_since_last_call() / 1e9
         period_ns = timer.timer_period_ns
         
         logger.info(f"Call #{call_count}: "

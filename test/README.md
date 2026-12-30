@@ -21,6 +21,48 @@ Both scripts test the same examples but are optimized for their respective platf
 - Python 3.8 or higher
 - Virtual environment with lwrclpy installed
 
+## Regression tests
+
+From the repository root, use an interpreter matching the installed Fast DDS
+extension and generated message packages. Install NumPy to include the video
+conversion tests.
+
+```bash
+python3 -m unittest discover -s test -v
+```
+
+If two local example processes fail to discover each other, the optional
+Fast DDS profile below sets the initial peer to 127.0.0.1. Run these commands
+from the repository root in both terminals before starting the server and
+client. Use a domain ID shared by the test processes.
+
+```bash
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export FASTDDS_DEFAULT_PROFILES_FILE="$PWD/test/fastdds_loopback.xml"
+export ROS_DOMAIN_ID=57
+```
+
+Run `python3 examples/services/set_bool/server.py` in one terminal and
+`python3 examples/services/set_bool/client.py` in the other. Expect five
+responses with alternating True and False flags. This profile only configures
+discovery. Close the test terminals to discard the environment overrides.
+
+## Publish and receive benchmark
+
+Run from the repository root with the same environment as the regression tests.
+
+```bash
+python3 -m test.benchmark_pubsub --trials 7 --size 524288
+```
+
+This measures a prebuilt Int32, a shared memory signal, and a shared memory
+message with a full DDS payload. Each trial times publishing, polling and
+checking the scalar or the length and first and last bytes of the shared buffer.
+The output reports median trial averages per message. Thread CPU time excludes
+background DDS threads. Use the same machine, Python, DDS profile and byte
+count when comparing revisions. Keep the shared memory history within the
+available system capacity.
+
 ## How to Run Tests
 
 ### macOS

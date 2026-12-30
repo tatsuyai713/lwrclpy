@@ -40,6 +40,9 @@ def main():
     print(f"Custom context OK: {custom_context.ok()}")
     print(f"Custom domain ID: {custom_context.get_domain_id()}")
     
+    custom_node = rclpy.create_node("custom_context_node", context=custom_context)
+    custom_node.create_timer(0.01, lambda: print("Timer fired in the custom context"))
+    rclpy.spin_once(custom_node, timeout_sec=1.0)
     custom_context.shutdown()
     print(f"After shutdown: {custom_context.ok()}")
     print()
@@ -86,7 +89,7 @@ def main():
     # 6. Proper shutdown pattern
     print("--- Recommended Shutdown Pattern ---")
     print("""
-    # Always use try/finally for proper cleanup:
+    node = None
     
     try:
         rclpy.init()

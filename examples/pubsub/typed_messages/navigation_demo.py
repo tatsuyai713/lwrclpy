@@ -17,7 +17,7 @@ from builtin_interfaces.msg import Time
 def make_stamp(node):
     """Create timestamp from node's clock."""
     now = node.get_clock().now()
-    sec, nsec = now.seconds_nanoseconds
+    sec, nsec = now.seconds_nanoseconds()
     stamp = Time()
     stamp.sec(sec)
     stamp.nanosec(nsec)

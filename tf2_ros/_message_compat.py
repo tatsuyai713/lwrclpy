@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import inspect
 
+from lwrclpy.compat import _scalar_field
+
 
 _PATCHED = "__tf2_ros_property_compat__"
 _TF_FIELD_NAMES = {
@@ -31,6 +33,8 @@ _TF_FIELD_NAMES = {
 def _make_property(name, getter):
     def fget(self):
         value = getter(self)
+        if type(value) in (float, int, str):
+            return _scalar_field(value, self, getter)
         if not isinstance(value, (str, int, float, bool, bytes, bytearray, memoryview, list, tuple, dict, set, type(None))):
             try:
                 patch_message_class(value.__class__)

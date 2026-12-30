@@ -20,6 +20,8 @@ _SKIP_FIELDS = {"this", "thisown"}
 _field_names_cache: dict[type, tuple[str, ...]] = {}
 # msg_class -> tuple of callable zero-arg field names (getter/setter style)
 _callable_fields_cache: dict[type, tuple[str, ...]] = {}
+# Fixed SWIG accessors and optional native memoryview helpers, keyed by type.
+_exposure_fields_cache = {}
 
 # Avoid eagerly materializing large SWIG vectors such as sensor_msgs/Image.data.
 # Small vectors are still converted to lists for convenient rclpy-style access.
@@ -27,7 +29,7 @@ _EAGER_VECTOR_LIST_MAX_LEN = 4096
 
 
 def _is_swig_vector(value) -> bool:
-    return hasattr(value, '__iter__') and hasattr(value, 'size') and 'vector' in type(value).__name__
+    return 'vector' in type(value).__name__ and hasattr(value, '__iter__') and hasattr(value, 'size')
 
 
 def _is_swig_sequence(value) -> bool:
@@ -97,6 +99,34 @@ def _buffer_bytes(value):
     return None
 
 
+_VECTOR_FORMATS = {
+    "int8_t_vector": "b", "uint8_t_vector": "B",
+    "int16_t_vector": "h", "uint16_t_vector": "H",
+    "int32_t_vector": "i", "uint32_t_vector": "I",
+    "int64_t_vector": "q", "uint64_t_vector": "Q",
+    "float_vector": "f", "double_vector": "d",
+}
+_field_formats = {}
+
+
+def _typed_field_view(msg, name, view):
+    """Expose elements rather than bytes while keeping the native buffer."""
+    if view.format != "B":
+        return view
+    key = type(msg), name
+    fmt = _field_formats.get(key)
+    if fmt is None:
+        # Probe once on an empty instance. A getter may copy a large payload.
+        try:
+            probe = type(msg)()
+            field = getattr(probe, name)()
+            fmt = _VECTOR_FORMATS.get(type(field).__name__, "B")
+        except Exception:
+            fmt = "B"
+        _field_formats[key] = fmt
+    return view if fmt == "B" else view.cast(fmt)
+
+
 def _message_field_memoryview(msg, name: str):
     helper = getattr(msg, f"_lwrclpy_{name}_memoryview", None)
     if callable(helper):
@@ -114,9 +144,6 @@ def _message_field_bytes(msg, name: str):
             return bytes(helper())
         except Exception:
             pass
-    view = _message_field_memoryview(msg, name)
-    if view is not None:
-        return view
     return None
 
 
@@ -133,6 +160,12 @@ def _get_field_names(msg_cls) -> tuple[str, ...]:
     try:
         inst = msg_cls()
     except Exception:
+        return ()
+
+    # Container methods such as back() can abort in C++ on an empty vector.
+    # They must never be probed as zero-argument message field accessors.
+    if _is_swig_sequence(inst):
+        _field_names_cache[msg_cls] = ()
         return ()
 
     names: list[str] = []
@@ -376,23 +409,22 @@ def _get_value(src, name):
     """Extract a field value from *src* using fastddsgen conventions."""
     if name in _SKIP_FIELDS or name.startswith("_"):
         return None
-    fast_value = _message_field_memoryview(src, name)
-    if fast_value is None:
-        fast_value = _message_field_bytes(src, name)
-    if fast_value is not None:
-        return fast_value
+    # Direct assignment may shadow a generated getter before publish().
+    # Its native buffer still holds the previous value in that case.
     try:
         inst_dict = getattr(src, "__dict__", None)
         if inst_dict and name in inst_dict:
             v = inst_dict[name]
             if not callable(v):
                 return v
-            try:
-                return v()
-            except Exception:
-                return v
     except Exception:
         pass
+    fast_value = _message_field_memoryview(src, name)
+    if fast_value is not None:
+        return _typed_field_view(src, name, fast_value)
+    fast_value = _message_field_bytes(src, name)
+    if fast_value is not None:
+        return fast_value
     try:
         v = getattr(src, name)
     except Exception:
@@ -417,45 +449,45 @@ def _get_value(src, name):
     return None
 
 
+def _buffer_fallbacks(value):
+    """Only convert a payload after the setter rejects its original type."""
+    view = _buffer_view(value)
+    if view is None:
+        return
+    if view is not value:
+        yield view
+    try:
+        yield view.cast("B")
+    except (TypeError, ValueError):
+        # Non-contiguous views cannot be cast. They can still be copied.
+        pass
+    # Some bindings accept bytes but not buffer objects.
+    if type(value) is not bytes:
+        yield view.tobytes()
+
+
 def _assign(target, name, val, *, strict: bool = False) -> bool:
     """Assign *val* to *name* on *target* using fastddsgen conventions."""
     if name in _SKIP_FIELDS or name.startswith("_"):
         return False
     setter = getattr(target, name, None)
     if callable(setter):
-        candidates = [val]
-        view = _buffer_view(val)
-        if view is not None:
-            candidates.append(view)
-            try:
-                candidates.append(view.cast("B"))
-            except Exception:
-                pass
-            # Last-resort fallback for bindings that do not consume
-            # Py_buffer directly.  Prefer the buffer objects above so
-            # generated uint8/octet setters can do a single C++ copy.
-            candidates.append(view.tobytes())
-        seen_candidate_ids: set[int] = set()
-        last_error = None
-        for candidate in candidates:
-            candidate_id = id(candidate)
-            if candidate_id in seen_candidate_ids:
-                continue
-            seen_candidate_ids.add(candidate_id)
-            try:
-                setter(candidate)
-            except Exception as exc:
-                last_error = exc
-                continue
-            break
-        else:
+        try:
+            setter(val)
+            return True
+        except Exception as initial_error:
+            for candidate in _buffer_fallbacks(val):
+                try:
+                    setter(candidate)
+                    return True
+                except Exception:
+                    continue
             if strict:
                 raise TypeError(
                     f"Failed to assign field {type(target).__name__}.{name}: "
                     f"setter rejected {type(val).__name__}"
-                ) from last_error
+                ) from initial_error
             return False
-        return True
     # Fallback: explicit special-case for common fields present in __dict__ only
     if name == "data" and isinstance(val, (bytes, bytearray, memoryview)):
         try:
@@ -473,6 +505,25 @@ def _assign(target, name, val, *, strict: bool = False) -> bool:
 def _assign_required(target, name, val) -> None:
     if not _assign(target, name, val, strict=True):
         raise AttributeError(f"Failed to assign field {type(target).__name__}.{name}")
+
+
+def _native_copy(msg, cls):
+    """Use the generated C++ copy constructor for an unmodified SWIG proxy."""
+    # Python-side fields can contain data not present in the C++ object.
+    # The copy constructor is only sufficient when the native pointer is
+    # the sole instance attribute. Never probe a different constructor.
+    attrs = getattr(msg, "__dict__", None)
+    if not attrs or len(attrs) != 1 or "this" not in attrs or not hasattr(cls, "__swig_destroy__"):
+        return None
+    try:
+        result = cls(msg)
+        # Some wrappers silently call their default constructor when no
+        # copy overload exists. Confirm the copy before using it.
+        if result == msg:
+            return result
+    except (TypeError, ValueError, AttributeError):
+        pass
+    return None
 
 
 def _copy_val(val):
@@ -524,6 +575,9 @@ def _copy_val(val):
     if hasattr(val, "this"):
         try:
             sub_cls = type(val)
+            sub_clone = _native_copy(val, sub_cls)
+            if sub_clone is not None:
+                return sub_clone
             sub_clone = sub_cls()
             for fname in _get_field_names(sub_cls):
                 sub_val = _get_value(val, fname)
@@ -553,20 +607,38 @@ def expose_callable_fields(msg):
     Uses cached callable-field names to avoid re-computing dir() per message.
     """
     msg_cls = type(msg)
-    callable_names = _get_callable_fields(msg_cls)
+    if getattr(msg_cls, "__lwrclpy_parameter_arrays__", None):
+        # A ParameterValue can be updated after receipt. A snapshot view
+        # would point to freed storage when its SWIG vector is replaced.
+        from .parameters import _expose_fields, _PARAMETER_FIELDS
+        _expose_fields(msg, _PARAMETER_FIELDS)
+        return msg
+    fields = _exposure_fields_cache.get(msg_cls)
+    if fields is None:
+        # Probing nonexistent helpers on each scalar invokes SWIG __getattr__
+        # on the hot path. Dynamic Python messages still use normal lookup.
+        native = hasattr(msg_cls, "__swig_destroy__")
+        fields = tuple(
+            (name, not native or hasattr(msg_cls, f"_lwrclpy_{name}_memoryview"))
+            for name in _get_callable_fields(msg_cls)
+            if not isinstance(getattr(msg_cls, name, None), property)
+        )
+        _exposure_fields_cache[msg_cls] = fields
 
-    for name in callable_names:
+    attrs = getattr(msg, "__dict__", None)
+    has_overrides = attrs is not None and len(attrs) > 1
+    for name, has_buffer in fields:
         try:
             attr = getattr(msg, name)
         except Exception:
             continue
-        if not callable(attr):
-            # Already replaced (e.g., by __setattr__ patch) -- skip
+        if not callable(attr) or isinstance(attr, _ValueProxy):
             continue
-        fast_view = _message_field_memoryview(msg, name)
-        if fast_view is not None:
-            _shadow_attr(msg, name, fast_view)
-            continue
+        if has_buffer or (has_overrides and f"_lwrclpy_{name}_memoryview" in attrs):
+            fast_view = _message_field_memoryview(msg, name)
+            if fast_view is not None:
+                _shadow_attr(msg, name, _typed_field_view(msg, name, fast_view))
+                continue
         try:
             val = attr()
         except TypeError:
@@ -605,6 +677,19 @@ def clone_message(msg, msg_ctor):
 
     Uses cached field names to avoid repeated dir() calls.
     """
+    if type(msg) is msg_ctor and not hasattr(msg_ctor, "__iter__"):
+        clone = _native_copy(msg, msg_ctor)
+        if clone is not None:
+            return clone
+
+    if _is_swig_sequence(msg):
+        # Generated setters call clone_message even for std::vector fields.
+        # Use the SWIG copy constructor, preserving the element type.
+        try:
+            return msg_ctor(msg)
+        except TypeError:
+            return msg_ctor(list(msg))
+
     clone = msg_ctor()
 
     # Use cached field names from the message constructor type

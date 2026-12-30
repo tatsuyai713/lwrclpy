@@ -82,7 +82,7 @@ def main() -> int:
                     msg,
                     cuda_frame,
                     field="data",
-                    publish_ros_payload=True,
+                    publish_ros_payload=not args.metadata_only,
                 )
                 print(f"[send] seq={seq} cuda_ipc={used_ipc} metadata_only={args.metadata_only}")
             else:

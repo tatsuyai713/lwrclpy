@@ -83,7 +83,7 @@ def main():
         from builtin_interfaces.msg import Time
         header = pose_stamped.header()
         now = node.get_clock().now()
-        sec, nsec = now.seconds_nanoseconds
+        sec, nsec = now.seconds_nanoseconds()
         stamp = Time()
         stamp.sec(sec)
         stamp.nanosec(nsec)

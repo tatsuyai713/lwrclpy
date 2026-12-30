@@ -39,11 +39,13 @@ def main():
     args = parser.parse_args()
 
     rclpy.init()
+    node = None
     try:
         node = VideoRelay(args.input_topic, args.output_topic)
         rclpy.spin(node)
     finally:
-        node.destroy_node()
+        if node is not None:
+            node.destroy_node()
         rclpy.shutdown()
 
 

@@ -58,6 +58,19 @@ def set_fastdds_duration(duration, seconds: int, nanosec: int) -> None:
         setattr(duration, name, value)
 
 
+def metadata_topic_key(topic: str) -> str:
+    """Avoid aliasing distinct DDS topics such as rt/a/b and rt/a_b."""
+    # Keep the existing spelling for flat ROS names without trailing underscores.
+    if topic.startswith(TOPIC_PREFIX):
+        suffix = topic[len(TOPIC_PREFIX):]
+        if (suffix and len(suffix) <= 128 and suffix.isascii()
+                and suffix.replace("_", "").isalnum() and not suffix.endswith("_")):
+            return "rt_" + suffix
+    # Bound the size of hidden DDS names and local filesystem components.
+    from hashlib import sha256
+    return "v2_" + sha256(topic.encode("utf-8")).hexdigest()
+
+
 def service_topics(name: str, prefix: str = ""):
     cleaned = name.lstrip("/")
     req = f"{SERVICE_REQUEST_PREFIX}{cleaned}Request"

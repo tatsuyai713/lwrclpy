@@ -67,8 +67,9 @@ class RegisteredType:
     def type_name(self) -> str:
         return self._type_name
 
-    def register(self):
-        participant = get_participant()
+    def register(self, participant=None):
+        if participant is None:
+            participant = get_participant()
         # Fast DDS entities keep references to the registered TopicDataType.
         # Some Python bindings do not keep the wrapping TypeSupport alive for
         # us, so retain it for the participant lifetime.

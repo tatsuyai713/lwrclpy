@@ -16,7 +16,6 @@ except Exception:  # pragma: no cover - optional dependency for ROS2 compatibili
     GoalStatusArray = None
     GoalStatus = None
 
-from .context import get_participant
 from .future import Future
 from .qos import QoSProfile
 from .typesupport import RegisteredType
@@ -201,9 +200,9 @@ def _zero_stamp(msg):
                 return
 
 
-def _register_type(cls):
+def _register_type(participant, cls):
     resolved_cls = resolve_generated_type(cls)[1]
-    return RegisteredType(resolved_cls).register()
+    return RegisteredType(resolved_cls).register(participant)
 
 
 class _ServerGoalHandle:
@@ -287,7 +286,7 @@ class ActionServer:
         fast_callback: bool = False,
         expose_fields: Optional[bool] = None,
     ):
-        self._participant = get_participant()
+        self._participant = node._participant
         self._node = node
         self._callback_group = self._node._resolve_callback_group(callback_group)
         self._node._register_entity_callback_group(self, self._callback_group)
@@ -332,19 +331,19 @@ class ActionServer:
         qos = QoSProfile()
         self._send_goal_res_pub = Publisher(
             self._participant,
-            self._create_topic(f"{self._send_goal_topic}Reply", _register_type(self._send_goal_res_cls)),
+            self._create_topic(f"{self._send_goal_topic}Reply", _register_type(self._participant, self._send_goal_res_cls)),
             qos,
             msg_ctor=resolve_generated_type(self._send_goal_res_cls)[1],
         )
         self._get_result_res_pub = Publisher(
             self._participant,
-            self._create_topic(f"{self._get_result_topic}Reply", _register_type(self._get_result_res_cls)),
+            self._create_topic(f"{self._get_result_topic}Reply", _register_type(self._participant, self._get_result_res_cls)),
             qos,
             msg_ctor=resolve_generated_type(self._get_result_res_cls)[1],
         )
         self._feedback_pub = Publisher(
             self._participant,
-            self._create_topic(self._feedback_topic, _register_type(self._feedback_msg_cls)),
+            self._create_topic(self._feedback_topic, _register_type(self._participant, self._feedback_msg_cls)),
             qos,
             msg_ctor=resolve_generated_type(self._feedback_msg_cls)[1],
         )
@@ -357,7 +356,7 @@ class ActionServer:
                 self._goal_status_ctor = resolve_generated_type(GoalStatus)[1]
                 self._status_pub = Publisher(
                     self._participant,
-                    self._create_topic(self._status_topic, _register_type(GoalStatusArray)),
+                    self._create_topic(self._status_topic, _register_type(self._participant, GoalStatusArray)),
                     qos,
                     msg_ctor=self._status_msg_ctor,
                 )
@@ -367,7 +366,7 @@ class ActionServer:
                 self._goal_status_ctor = None
         self._cancel_res_pub = Publisher(
             self._participant,
-            self._create_topic(f"{self._cancel_topic}Reply", _register_type(self._cancel_res_cls)),
+            self._create_topic(f"{self._cancel_topic}Reply", _register_type(self._participant, self._cancel_res_cls)),
             qos,
             msg_ctor=resolve_generated_type(self._cancel_res_cls)[1],
         )
@@ -381,7 +380,7 @@ class ActionServer:
 
         self._send_goal_sub = Subscription(
             self._participant,
-            self._create_topic(f"{self._send_goal_topic}Request", _register_type(self._send_goal_req_cls)),
+            self._create_topic(f"{self._send_goal_topic}Request", _register_type(self._participant, self._send_goal_req_cls)),
             qos,
             self._on_send_goal,
             send_goal_req_ctor,
@@ -389,7 +388,7 @@ class ActionServer:
         )
         self._get_result_sub = Subscription(
             self._participant,
-            self._create_topic(f"{self._get_result_topic}Request", _register_type(self._get_result_req_cls)),
+            self._create_topic(f"{self._get_result_topic}Request", _register_type(self._participant, self._get_result_req_cls)),
             qos,
             self._on_get_result,
             get_result_req_ctor,
@@ -397,12 +396,14 @@ class ActionServer:
         )
         self._cancel_sub = Subscription(
             self._participant,
-            self._create_topic(f"{self._cancel_topic}Request", _register_type(self._cancel_req_cls)),
+            self._create_topic(f"{self._cancel_topic}Request", _register_type(self._participant, self._cancel_req_cls)),
             qos,
             self._on_cancel,
             cancel_req_ctor,
             enqueue_cb=enqueue_action_callback,
         )
+
+        self._node.context.track_entity(self)
 
     def _create_topic(self, name: str, type_name: str):
         topic_obj, _ = get_or_create_topic(self._participant, name, type_name)
@@ -711,6 +712,7 @@ class ActionServer:
         self._publish_if_alive(self._status_pub, msg)
 
     def destroy(self):
+        self._node.context.untrack_entity(self)
         try:
             self._node._unregister_entity_callback_group(self)
         except Exception:
@@ -860,7 +862,7 @@ class ActionClient:
 
     def __init__(self, node, action_type, action_name: str, *, callback_group=None,
                  fast_callback: bool = False, expose_fields: Optional[bool] = None):
-        self._participant = get_participant()
+        self._participant = node._participant
         self._node = node
         self._callback_group = self._node._resolve_callback_group(callback_group)
         self._node._register_entity_callback_group(self, self._callback_group)
@@ -898,19 +900,19 @@ class ActionClient:
         qos = QoSProfile()
         self._send_goal_pub = Publisher(
             self._participant,
-            self._create_topic(f"{self._send_goal_topic}Request", _register_type(self._send_goal_req_cls)),
+            self._create_topic(f"{self._send_goal_topic}Request", _register_type(self._participant, self._send_goal_req_cls)),
             qos,
             msg_ctor=resolve_generated_type(self._send_goal_req_cls)[1],
         )
         self._get_result_pub = Publisher(
             self._participant,
-            self._create_topic(f"{self._get_result_topic}Request", _register_type(self._get_result_req_cls)),
+            self._create_topic(f"{self._get_result_topic}Request", _register_type(self._participant, self._get_result_req_cls)),
             qos,
             msg_ctor=resolve_generated_type(self._get_result_req_cls)[1],
         )
         self._cancel_pub = Publisher(
             self._participant,
-            self._create_topic(f"{self._cancel_topic}Request", _register_type(self._cancel_req_cls)),
+            self._create_topic(f"{self._cancel_topic}Request", _register_type(self._participant, self._cancel_req_cls)),
             qos,
             msg_ctor=resolve_generated_type(self._cancel_req_cls)[1],
         )
@@ -925,7 +927,7 @@ class ActionClient:
 
         self._send_goal_res_sub = Subscription(
             self._participant,
-            self._create_topic(f"{self._send_goal_topic}Reply", _register_type(self._send_goal_res_cls)),
+            self._create_topic(f"{self._send_goal_topic}Reply", _register_type(self._participant, self._send_goal_res_cls)),
             qos,
             self._on_send_goal_response,
             send_goal_res_ctor,
@@ -933,7 +935,7 @@ class ActionClient:
         )
         self._result_sub = Subscription(
             self._participant,
-            self._create_topic(f"{self._get_result_topic}Reply", _register_type(self._get_result_res_cls)),
+            self._create_topic(f"{self._get_result_topic}Reply", _register_type(self._participant, self._get_result_res_cls)),
             qos,
             self._on_result_response,
             get_result_res_ctor,
@@ -941,7 +943,7 @@ class ActionClient:
         )
         self._feedback_sub = Subscription(
             self._participant,
-            self._create_topic(self._feedback_topic, _register_type(self._feedback_msg_cls)),
+            self._create_topic(self._feedback_topic, _register_type(self._participant, self._feedback_msg_cls)),
             qos,
             self._on_feedback,
             feedback_ctor,
@@ -949,12 +951,14 @@ class ActionClient:
         )
         self._cancel_res_sub = Subscription(
             self._participant,
-            self._create_topic(f"{self._cancel_topic}Reply", _register_type(self._cancel_res_cls)),
+            self._create_topic(f"{self._cancel_topic}Reply", _register_type(self._participant, self._cancel_res_cls)),
             qos,
             self._on_cancel_response,
             cancel_res_ctor,
             enqueue_cb=enqueue_action_callback,
         )
+
+        self._node.context.track_entity(self)
 
     def _create_topic(self, name: str, type_name: str):
         topic_obj, _ = get_or_create_topic(self._participant, name, type_name)
@@ -1280,6 +1284,7 @@ class ActionClient:
                 pass
 
     def destroy(self):
+        self._node.context.untrack_entity(self)
         try:
             self._node._unregister_entity_callback_group(self)
         except Exception:

@@ -22,6 +22,7 @@ class FibonacciActionServer(Node):
             goal_callback=self.goal_callback,
             cancel_callback=self.cancel_callback,
         )
+        self.get_logger().info("Fibonacci action server ready")
 
     def goal_callback(self, goal_request):
         self.get_logger().info(f"Received goal request: order={goal_request.order}")
@@ -59,7 +60,7 @@ class FibonacciActionServer(Node):
             result = Fibonacci.Result()
             result.sequence = seq
             goal_handle.succeed()
-            self.get_logger().info(f"Goal succeeded with sequence: {result.sequence}")
+            self.get_logger().info(f"Goal succeeded with sequence: {seq}")
             return result
         except Exception as e:
             # Log exception details to stderr for debugging

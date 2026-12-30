@@ -1,12 +1,13 @@
-import logging
 import os
 import threading
 import time
 from collections import deque
+from copy import copy
 from typing import Optional, List, Any
 
-from .context import get_participant
-from .parameters import Parameter, ParameterType, SetParametersResult, coerce_parameter
+from .context import Context, get_default_context
+from .logging import get_logger
+from .parameters import Parameter, ParameterDescriptor, ParameterType, SetParametersResult, coerce_parameter
 from .qos import QoSProfile
 from .publisher import Publisher
 from .subscription import Subscription
@@ -20,7 +21,7 @@ from .utils import (
 )
 from .client import Client
 from .service import Service
-from .clock import Clock
+from .clock import Clock, ClockType
 from .guard_condition import GuardCondition
 from .topic_endpoint_info import TopicEndpointInfo, TopicEndpointTypeEnum
 
@@ -31,9 +32,6 @@ def _patch_message_type_for_compat(msg_cls) -> None:
         patch_message_class(msg_cls)
     except Exception:
         pass
-
-
-_LOGGER_STATE_MAX = env_int("LWRCLPY_LOGGER_STATE_MAX", 4096, minimum=1)
 
 
 # --- rclpy.Rate 相当（壁時計ベース） -----------------------------------------
@@ -74,219 +72,27 @@ class _WallRate:
         self._next_ns += self._period_ns
 
 
-class _NodeLogger:
-    """Minimal rclpy.get_logger() equivalent backed by Python logging."""
-
-    _configured = False
-    _throttle_last: dict = {}  # class-level storage for throttle timestamps
-    _once_logged: set = set()  # class-level storage for once-only messages
-    _skipfirst_done: set = set()  # class-level storage for skipfirst messages
-
-    def __init__(self, name: str):
-        if not _NodeLogger._configured and not logging.getLogger().handlers:
-            logging.basicConfig(
-                level=logging.INFO,
-                format="[%(levelname)s] %(name)s: %(message)s",
-            )
-            _NodeLogger._configured = True
-        self._logger = logging.getLogger(name)
-        self._name = name
-
-    @property
-    def name(self) -> str:
-        return self._name
-
-    def set_level(self, level):
-        """Set the logging level."""
-        if hasattr(level, 'value'):
-            self._logger.setLevel(level.value)
-        else:
-            self._logger.setLevel(level)
-
-    def get_effective_level(self):
-        """Get the effective logging level."""
-        from .logging import LoggingSeverity
-        level = self._logger.getEffectiveLevel()
-        try:
-            return LoggingSeverity(level)
-        except ValueError:
-            return LoggingSeverity.INFO
-
-    def debug(self, msg, *args, **kwargs):
-        self._logger.debug(msg, *args, **kwargs)
-
-    def info(self, msg, *args, **kwargs):
-        self._logger.info(msg, *args, **kwargs)
-
-    def warn(self, msg, *args, **kwargs):
-        self._logger.warning(msg, *args, **kwargs)
-
-    def warning(self, msg, *args, **kwargs):
-        self._logger.warning(msg, *args, **kwargs)
-
-    def error(self, msg, *args, **kwargs):
-        self._logger.error(msg, *args, **kwargs)
-
-    def fatal(self, msg, *args, **kwargs):
-        self._logger.fatal(msg, *args, **kwargs)
-
-    def critical(self, msg, *args, **kwargs):
-        self._logger.critical(msg, *args, **kwargs)
-
-    def log(self, level, msg, *args, **kwargs):
-        self._logger.log(level, msg, *args, **kwargs)
-
-    # Throttled logging methods
-    def _should_log_throttle(self, key: str, period: float) -> bool:
-        now = time.time()
-        last = _NodeLogger._throttle_last.get(key, 0)
-        if now - last >= period:
-            _NodeLogger._throttle_last[key] = now
-            _NodeLogger._prune_mapping(_NodeLogger._throttle_last)
-            return True
-        return False
-
-    @staticmethod
-    def _prune_mapping(mapping: dict) -> None:
-        while len(mapping) > _LOGGER_STATE_MAX:
-            try:
-                mapping.pop(next(iter(mapping)))
-            except Exception:
-                break
-
-    @staticmethod
-    def _add_bounded(state: set, key: str) -> None:
-        state.add(key)
-        while len(state) > _LOGGER_STATE_MAX:
-            try:
-                state.pop()
-            except KeyError:
-                break
-
-    def debug_throttle(self, period: float, msg, *args, **kwargs):
-        key = f"{self._name}:debug:{msg}"
-        if self._should_log_throttle(key, period):
-            self.debug(msg, *args, **kwargs)
-
-    def info_throttle(self, period: float, msg, *args, **kwargs):
-        key = f"{self._name}:info:{msg}"
-        if self._should_log_throttle(key, period):
-            self.info(msg, *args, **kwargs)
-
-    def warn_throttle(self, period: float, msg, *args, **kwargs):
-        key = f"{self._name}:warn:{msg}"
-        if self._should_log_throttle(key, period):
-            self.warn(msg, *args, **kwargs)
-
-    def warning_throttle(self, period: float, msg, *args, **kwargs):
-        self.warn_throttle(period, msg, *args, **kwargs)
-
-    def error_throttle(self, period: float, msg, *args, **kwargs):
-        key = f"{self._name}:error:{msg}"
-        if self._should_log_throttle(key, period):
-            self.error(msg, *args, **kwargs)
-
-    def fatal_throttle(self, period: float, msg, *args, **kwargs):
-        key = f"{self._name}:fatal:{msg}"
-        if self._should_log_throttle(key, period):
-            self.fatal(msg, *args, **kwargs)
-
-    # Once-only logging methods
-    def debug_once(self, msg, *args, **kwargs):
-        key = f"{self._name}:debug:{msg}"
-        if key not in _NodeLogger._once_logged:
-            _NodeLogger._add_bounded(_NodeLogger._once_logged, key)
-            self.debug(msg, *args, **kwargs)
-
-    def info_once(self, msg, *args, **kwargs):
-        key = f"{self._name}:info:{msg}"
-        if key not in _NodeLogger._once_logged:
-            _NodeLogger._add_bounded(_NodeLogger._once_logged, key)
-            self.info(msg, *args, **kwargs)
-
-    def warn_once(self, msg, *args, **kwargs):
-        key = f"{self._name}:warn:{msg}"
-        if key not in _NodeLogger._once_logged:
-            _NodeLogger._add_bounded(_NodeLogger._once_logged, key)
-            self.warn(msg, *args, **kwargs)
-
-    def warning_once(self, msg, *args, **kwargs):
-        self.warn_once(msg, *args, **kwargs)
-
-    def error_once(self, msg, *args, **kwargs):
-        key = f"{self._name}:error:{msg}"
-        if key not in _NodeLogger._once_logged:
-            _NodeLogger._add_bounded(_NodeLogger._once_logged, key)
-            self.error(msg, *args, **kwargs)
-
-    def fatal_once(self, msg, *args, **kwargs):
-        key = f"{self._name}:fatal:{msg}"
-        if key not in _NodeLogger._once_logged:
-            _NodeLogger._add_bounded(_NodeLogger._once_logged, key)
-            self.fatal(msg, *args, **kwargs)
-
-    # Skip-first logging methods
-    def debug_skipfirst(self, msg, *args, **kwargs):
-        key = f"{self._name}:debug:{msg}"
-        if key in _NodeLogger._skipfirst_done:
-            self.debug(msg, *args, **kwargs)
-        else:
-            _NodeLogger._add_bounded(_NodeLogger._skipfirst_done, key)
-
-    def info_skipfirst(self, msg, *args, **kwargs):
-        key = f"{self._name}:info:{msg}"
-        if key in _NodeLogger._skipfirst_done:
-            self.info(msg, *args, **kwargs)
-        else:
-            _NodeLogger._add_bounded(_NodeLogger._skipfirst_done, key)
-
-    def warn_skipfirst(self, msg, *args, **kwargs):
-        key = f"{self._name}:warn:{msg}"
-        if key in _NodeLogger._skipfirst_done:
-            self.warn(msg, *args, **kwargs)
-        else:
-            _NodeLogger._add_bounded(_NodeLogger._skipfirst_done, key)
-
-    def warning_skipfirst(self, msg, *args, **kwargs):
-        self.warn_skipfirst(msg, *args, **kwargs)
-
-    def error_skipfirst(self, msg, *args, **kwargs):
-        key = f"{self._name}:error:{msg}"
-        if key in _NodeLogger._skipfirst_done:
-            self.error(msg, *args, **kwargs)
-        else:
-            _NodeLogger._add_bounded(_NodeLogger._skipfirst_done, key)
-
-    def fatal_skipfirst(self, msg, *args, **kwargs):
-        key = f"{self._name}:fatal:{msg}"
-        if key in _NodeLogger._skipfirst_done:
-            self.fatal(msg, *args, **kwargs)
-        else:
-            _NodeLogger._add_bounded(_NodeLogger._skipfirst_done, key)
-
-    def get_child(self, suffix: str) -> "_NodeLogger":
-        """Get a child logger with the given suffix."""
-        child_name = f"{self._name}.{suffix}"
-        return _NodeLogger(child_name)
-
-
 class Node:
     def __init__(
         self,
-        name: str,
+        name: Optional[str] = None,
         namespace: str = "",
         *,
+        node_name: Optional[str] = None,
+        context: Optional[Context] = None,
         allow_undeclared_parameters: bool = True,
         automatically_declare_parameters_from_overrides: bool = False,
         parameters: Optional[List[Parameter]] = None,
+        parameter_overrides: Optional[List[Parameter]] = None,
     ):
-        self._name = name
-        self._namespace = namespace if namespace.startswith("/") or namespace == "" else "/" + namespace
+        if (name is None) == (node_name is None):
+            raise TypeError("Pass exactly one of node_name or name")
+        self._name = node_name if node_name is not None else name
+        self._namespace = "/" + (namespace or "").strip("/")
         self._pubsub_prefix = TOPIC_PREFIX  # ROS 2 DDS mapping: rt/<topic>
         self._service_prefix = ""  # rq/rr are applied in client/service helpers
-        self._participant = get_participant()
-        self._logger = _NodeLogger(self.get_fully_qualified_name())
-        self._topics: dict[str, tuple[object, bool]] = {}  # resolved name -> (Topic, owned)
+        self._context = get_default_context() if context is None else context
+        self._logger = get_logger(self.get_fully_qualified_name().strip("/").replace("/", "."))
         self._publishers: List[Publisher] = []
         self._subscriptions: List[Subscription] = []
         self._clients: List[Client] = []
@@ -307,18 +113,33 @@ class Node:
         self._parameter_descriptors: dict[str, Any] = {}
         self._parameters_lock = threading.Lock()
         self._allow_undeclared_parameters = allow_undeclared_parameters
-        self._auto_declare_from_overrides = automatically_declare_parameters_from_overrides
-        self._clock = Clock()
+        self._parameter_overrides = {p.name: p for p in parameter_overrides or ()}
+        self._clock = Clock(clock_type=ClockType.ROS_TIME, context=self.context)
         self._default_callback_group = None
         self._callback_groups: List[Any] = []
         self._entity_callback_groups: dict[Any, Any] = {}
+        self._metadata_lock = threading.RLock()
         self._cuda_ipc_metadata_publishers: dict[str, Publisher] = {}
-        self._cuda_ipc_metadata_subscriptions: List[Subscription] = []
+        self._metadata_subscriptions: dict[Subscription, list[Subscription]] = {}
         self._shm_metadata_publishers: dict[str, Publisher] = {}
-        self._shm_metadata_subscriptions: List[Subscription] = []
 
         if parameters:
-            self.declare_parameters("", [(p.name, p.value) if isinstance(p, Parameter) else p for p in parameters])
+            self.declare_parameters("", parameters)
+        if automatically_declare_parameters_from_overrides:
+            for key, param in self._parameter_overrides.items():
+                if not self.has_parameter(key):
+                    self.declare_parameter(key, param.value, ParameterDescriptor(dynamic_typing=True))
+
+        self.context.track_node(self)
+
+    @property
+    def context(self) -> Context:
+        return self._context
+
+    @property
+    def _participant(self):
+        self._raise_if_destroyed()
+        return self.context.get_participant()
 
     def _cache_key(self, msg_cls):
         return f"{msg_cls.__module__}.{msg_cls.__name__}"
@@ -355,8 +176,6 @@ class Node:
             # rclpy QoS flag: use the expanded name as the raw DDS topic name
             # (no rt/ prefix) for interop with non-ROS DDS endpoints.
             return resolved
-        if resolved.startswith(self._pubsub_prefix):
-            return resolved
         return f"{self._pubsub_prefix}{resolved}" if self._pubsub_prefix else resolved
 
     # ------------------- rclpy 風の Rate / sleep -------------------
@@ -391,37 +210,40 @@ class Node:
 
     def declare_parameter(self, name: str, value=None, descriptor=None, ignore_override: bool = False):
         """Store a parameter locally (best-effort rclpy compatibility)."""
-        del ignore_override
         with self._parameters_lock:
             if name in self._parameters:
-                if descriptor is not None:
-                    self._parameter_descriptors[name] = descriptor
-                return self._parameters[name]
-            param = Parameter(name, value)
+                raise ValueError(f"Parameter '{name}' is already declared")
+            default = Parameter(name, value)
+            descriptor = copy(descriptor) if descriptor is not None else ParameterDescriptor()
+            descriptor.name = name
+            if descriptor.type == ParameterType.NOT_SET:
+                descriptor.type = default.type_
+            param = default if ignore_override else self._parameter_overrides.get(name, default)
             validation = self._validate_parameter_update(param, descriptor)
             if not validation.successful:
                 raise ValueError(validation.reason)
             self._parameters[name] = param
-            if descriptor is not None:
-                self._parameter_descriptors[name] = descriptor
+            self._parameter_descriptors[name] = descriptor
             return param
 
-    def declare_parameters(self, namespace: str, parameters):
+    def declare_parameters(self, namespace: str, parameters, ignore_override: bool = False):
         """Bulk declare with optional namespace prefix."""
-        ns = namespace.rstrip("/") + "/" if namespace else ""
+        ns = namespace + "." if namespace else ""
         declared = []
         for p in parameters:
             if isinstance(p, Parameter):
                 name, value, descriptor = p.name, p.value, None
             else:
-                if len(p) == 2:
+                if len(p) == 1:
+                    name, value, descriptor = p[0], None, None
+                elif len(p) == 2:
                     name, value = p
                     descriptor = None
                 elif len(p) == 3:
                     name, value, descriptor = p
                 else:
-                    raise TypeError("declare_parameters expects (name, value) or (name, value, descriptor) tuples")
-            declared.append(self.declare_parameter(ns + name, value, descriptor=descriptor))
+                    raise TypeError("declare_parameters expects (name,), (name, value) or (name, value, descriptor) tuples")
+            declared.append(self.declare_parameter(ns + name, value, descriptor=descriptor, ignore_override=ignore_override))
         return declared
 
     def has_parameter(self, name: str) -> bool:
@@ -439,7 +261,15 @@ class Node:
     def get_parameter_or(self, name: str, alternative_value=None):
         with self._parameters_lock:
             param = self._parameters.get(name)
-        return param if param is not None else alternative_value
+        if param is not None and param.type_ != ParameterType.NOT_SET and param.value is not None:
+            return param
+        return Parameter(name) if alternative_value is None else alternative_value
+
+    def get_parameters_by_prefix(self, prefix: str):
+        key = prefix + "." if prefix else ""
+        with self._parameters_lock:
+            return {name[len(key):]: param for name, param in self._parameters.items()
+                    if name.startswith(key)}
 
     def get_parameters(self, names) -> List[Parameter]:
         return [self.get_parameter(n) for n in names]
@@ -456,12 +286,9 @@ class Node:
         with self._parameters_lock:
             for p in parameters:
                 param = coerce_parameter(p)
-                if param.name not in self._parameters:
-                    if self._auto_declare_from_overrides or self._allow_undeclared_parameters:
-                        pass
-                    else:
-                        results.append(SetParametersResult(False, f"Parameter '{param.name}' not declared"))
-                        continue
+                if param.name not in self._parameters and not self._allow_undeclared_parameters:
+                    results.append(SetParametersResult(False, f"Parameter '{param.name}' not declared"))
+                    continue
                 validation = self._validate_parameter_update(param, self._parameter_descriptors.get(param.name))
                 if not validation.successful:
                     results.append(validation)
@@ -474,9 +301,7 @@ class Node:
         coerced = [coerce_parameter(p) for p in parameters]
         with self._parameters_lock:
             for param in coerced:
-                if param.name not in self._parameters and not (
-                    self._auto_declare_from_overrides or self._allow_undeclared_parameters
-                ):
+                if param.name not in self._parameters and not self._allow_undeclared_parameters:
                     return SetParametersResult(False, f"Parameter '{param.name}' not declared")
                 validation = self._validate_parameter_update(param, self._parameter_descriptors.get(param.name))
                 if not validation.successful:
@@ -502,7 +327,8 @@ class Node:
             expected_type = ParameterType(expected_type)
         except ValueError:
             return SetParametersResult(False, f"Invalid descriptor type for parameter '{param.name}'")
-        if expected_type != ParameterType.NOT_SET and param.type != expected_type:
+        if (not getattr(descriptor, "dynamic_typing", False)
+                and expected_type != ParameterType.NOT_SET and param.type != expected_type):
             return SetParametersResult(False, f"Parameter '{param.name}' has type {param.type.name}; expected {expected_type.name}")
 
         if param.type == ParameterType.INTEGER:
@@ -513,7 +339,7 @@ class Node:
 
     @staticmethod
     def _validate_numeric_ranges(name: str, value, ranges) -> SetParametersResult:
-        if not ranges:
+        if value is None or not ranges:
             return SetParametersResult(True, "")
         for range_spec in ranges:
             low = getattr(range_spec, "from_value", None)
@@ -640,13 +466,12 @@ class Node:
         type_name = self._type_cache.get(key)
         if not type_name:
             ts = RegisteredType(msg_cls)
-            type_name = ts.register()
+            type_name = ts.register(self._participant)
             self._type_cache[key] = type_name
         resolved_topic = self._resolve_topic_name(
             topic, avoid_ros_namespace_conventions=qos.avoid_ros_namespace_conventions
         )
-        topic_obj, owned = self._create_topic(resolved_topic, type_name)
-        self._topics[resolved_topic] = (topic_obj, owned)
+        topic_obj, _ = self._create_topic(resolved_topic, type_name)
         pub = Publisher(
             self._participant,
             topic_obj,
@@ -657,9 +482,11 @@ class Node:
             event_callbacks=event_callbacks,
             qos_overriding_options=qos_overriding_options,
         )
-        self._configure_cuda_ipc_publisher(pub, resolved_topic, qos)
-        self._configure_shared_memory_publisher(pub, resolved_topic, qos)
-        self._track_entity(self._publishers, pub)
+        with self._metadata_lock:
+            if not vars(msg_cls).get("__lwrclpy_scalar_only__", False):
+                self._configure_cuda_ipc_publisher(pub, resolved_topic, qos)
+                self._configure_shared_memory_publisher(pub, resolved_topic, qos)
+            self._track_entity(self._publishers, pub)
         return pub
 
     def create_subscription(
@@ -697,13 +524,12 @@ class Node:
         type_name = self._type_cache.get(key)
         if not type_name:
             ts = RegisteredType(msg_cls)
-            type_name = ts.register()
+            type_name = ts.register(self._participant)
             self._type_cache[key] = type_name
         resolved_topic = self._resolve_topic_name(
             topic, avoid_ros_namespace_conventions=qos.avoid_ros_namespace_conventions
         )
-        topic_obj, owned = self._create_topic(resolved_topic, type_name)
-        self._topics[resolved_topic] = (topic_obj, owned)
+        topic_obj, _ = self._create_topic(resolved_topic, type_name)
         # メッセージ生成
         msg_ctor = msg_cls
         enqueue_subscription_callback, bind_subscription_callback = self._make_deferred_entity_enqueue()
@@ -726,9 +552,11 @@ class Node:
             content_filter_options=content_filter_options,
         )
         self._register_entity_callback_group(sub, group)
-        self._configure_cuda_ipc_subscription(sub, resolved_topic, qos)
-        self._configure_shared_memory_subscription(sub, resolved_topic, qos)
-        self._track_entity(self._subscriptions, sub)
+        with self._metadata_lock:
+            if not vars(msg_cls).get("__lwrclpy_scalar_only__", False):
+                self._configure_cuda_ipc_subscription(sub, resolved_topic, qos)
+                self._configure_shared_memory_subscription(sub, resolved_topic, qos)
+            self._track_entity(self._subscriptions, sub)
         bind_subscription_callback(sub)
         return sub
 
@@ -739,7 +567,8 @@ class Node:
         resolved = resolve_name(srv_name, self._namespace, self._name)
         enqueue_client_callback, bind_client_callback = self._make_deferred_entity_enqueue()
 
-        client = Client(srv_type, resolved, qos, topic_prefix=self._service_prefix, enqueue_cb=enqueue_client_callback)
+        client = Client(srv_type, resolved, qos, topic_prefix=self._service_prefix, enqueue_cb=enqueue_client_callback, context=self.context)
+        client.callback_group = group
         self._track_entity(self._clients, client)
         self._register_entity_callback_group(client, group)
         bind_client_callback(client)
@@ -752,7 +581,8 @@ class Node:
         resolved = resolve_name(srv_name, self._namespace, self._name)
         enqueue_service_callback, bind_service_callback = self._make_deferred_entity_enqueue()
 
-        service = Service(srv_type, resolved, callback, qos, topic_prefix=self._service_prefix, enqueue_cb=enqueue_service_callback)
+        service = Service(srv_type, resolved, callback, qos, topic_prefix=self._service_prefix, enqueue_cb=enqueue_service_callback, context=self.context)
+        service.callback_group = group
         self._track_entity(self._services, service)
         self._register_entity_callback_group(service, group)
         bind_service_callback(service)
@@ -772,21 +602,35 @@ class Node:
         self._track_entity(self._action_clients, client)
         return client
 
-    def create_timer(self, period_sec: float, callback, *, callback_group=None, oneshot: bool = False):
+    def create_timer(
+        self, timer_period_sec: float | None = None, callback=None, *, callback_group=None,
+        oneshot: bool = False, autostart: bool = True, period_sec: float | None = None,
+        clock: Clock | None = None,
+    ):
         self._raise_if_destroyed()
+        # Accept the original lwrclpy period_sec keyword as an alias.
+        if period_sec is not None:
+            if timer_period_sec is not None:
+                raise TypeError("Specify only one of timer_period_sec and period_sec")
+            timer_period_sec = period_sec
+        if timer_period_sec is None or not callable(callback):
+            raise TypeError("create_timer requires a period and a callable callback")
         from .timer import create_timer
         group = self._resolve_callback_group(callback_group)
         enqueue_timer_callback, bind_timer_callback = self._make_deferred_entity_enqueue()
 
         # Enqueue timer callbacks into the node's callback queue
-        t = create_timer(period_sec, callback, oneshot=oneshot, enqueue_cb=enqueue_timer_callback)
+        t = create_timer(timer_period_sec, callback, oneshot=oneshot,
+                         enqueue_cb=enqueue_timer_callback, autostart=autostart,
+                         clock=self.get_clock() if clock is None else clock)
+        t.callback_group = group
         self._track_entity(self._timers, t)
         self._register_entity_callback_group(t, group)
         bind_timer_callback(t)
         return t
 
     def create_wall_timer(self, period_sec: float, callback):
-        return self.create_timer(period_sec, callback)
+        return self.create_timer(period_sec, callback, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
     def create_guard_condition(self, callback, *, callback_group=None):
         self._raise_if_destroyed()
@@ -799,66 +643,62 @@ class Node:
         bind_guard_callback(gc)
         return gc
 
+    def _destroy_entity(self, collection, entity) -> bool:
+        with self._callback_lock:
+            if self._destroyed or entity not in collection:
+                return False
+            collection.remove(entity)
+            pending = [item for item in self._callback_queue
+                       if len(item) == 3 and item[2] is entity]
+            if pending:
+                self._callback_queue = deque(item for item in self._callback_queue
+                                             if len(item) != 3 or item[2] is not entity)
+        for callback, _, _ in pending:
+            self._notify_dropped_callback(callback)
+        self._unregister_entity_callback_group(entity)
+        entity.destroy()
+        return True
+
     def destroy_publisher(self, pub):
-        try:
-            pub.destroy()
-        finally:
-            if pub in self._publishers:
-                self._publishers.remove(pub)
+        with self._metadata_lock:
+            if not self._destroy_entity(self._publishers, pub):
+                return False
+            # Publishers on a common topic share a metadata writer.
+            for cache, attr, topic in (
+                (self._cuda_ipc_metadata_publishers, "_cuda_ipc_metadata_pub", pub._cuda_ipc_topic_name),
+                (self._shm_metadata_publishers, "_shm_metadata_pub", pub._shm_topic_name),
+            ):
+                writer = cache.get(topic)
+                if writer is not None and not any(getattr(p, attr) is writer for p in self._publishers):
+                    del cache[topic]
+                    self._destroy_entity(self._publishers, writer)
+            return True
 
     def destroy_subscription(self, sub):
-        try:
-            sub.destroy()
-        finally:
-            self._unregister_entity_callback_group(sub)
-            if sub in self._subscriptions:
-                self._subscriptions.remove(sub)
+        with self._metadata_lock:
+            if not self._destroy_entity(self._subscriptions, sub):
+                return False
+            for reader in self._metadata_subscriptions.pop(sub, ()):
+                self._destroy_entity(self._subscriptions, reader)
+            return True
 
     def destroy_timer(self, timer):
-        try:
-            timer.cancel()
-        finally:
-            self._unregister_entity_callback_group(timer)
-            if timer in self._timers:
-                self._timers.remove(timer)
+        return self._destroy_entity(self._timers, timer)
 
     def destroy_client(self, client):
-        try:
-            client.destroy()
-        finally:
-            self._unregister_entity_callback_group(client)
-            if client in self._clients:
-                self._clients.remove(client)
+        return self._destroy_entity(self._clients, client)
 
     def destroy_service(self, service):
-        try:
-            service.destroy()
-        finally:
-            self._unregister_entity_callback_group(service)
-            if service in self._services:
-                self._services.remove(service)
+        return self._destroy_entity(self._services, service)
 
     def destroy_action_server(self, server):
-        try:
-            server.destroy()
-        finally:
-            if server in self._action_servers:
-                self._action_servers.remove(server)
+        return self._destroy_entity(self._action_servers, server)
 
     def destroy_action_client(self, client):
-        try:
-            client.destroy()
-        finally:
-            if client in self._action_clients:
-                self._action_clients.remove(client)
+        return self._destroy_entity(self._action_clients, client)
 
     def destroy_guard_condition(self, gc):
-        try:
-            gc.destroy()
-        finally:
-            self._unregister_entity_callback_group(gc)
-            if gc in self._guard_conditions:
-                self._guard_conditions.remove(gc)
+        return self._destroy_entity(self._guard_conditions, gc)
 
     def get_name(self):
         return self._name
@@ -1060,16 +900,19 @@ class Node:
         return self._service_names_and_types(self._clients)
 
     def destroy_node(self):
-        with self._callback_lock:
+        with self._metadata_lock, self._callback_lock:
             if self._destroyed:
                 return
             self._destroyed = True
+            self._metadata_subscriptions.clear()
+            self._cuda_ipc_metadata_publishers.clear()
+            self._shm_metadata_publishers.clear()
 
         # Cancel timers first
         for t in self._timers:
             try:
                 self._unregister_entity_callback_group(t)
-                t.cancel()
+                t.destroy()
             except Exception:
                 pass
         self._timers.clear()
@@ -1144,11 +987,7 @@ class Node:
 
         self._entity_callback_groups.clear()
 
-        # Note: Topics are managed by Fast DDS and shared across multiple
-        # DataWriters/DataReaders. We don't delete them explicitly to avoid
-        # double-free issues. Fast DDS will clean them up when the participant
-        # is destroyed.
-        self._topics.clear()
+        self.context.untrack_node(self)
 
     def _resolve_std_msgs_string(self):
         try:
@@ -1168,7 +1007,7 @@ class Node:
             return type_name
         try:
             ts = RegisteredType(msg_cls)
-            type_name = ts.register()
+            type_name = ts.register(self._participant)
         except Exception:
             return None
         self._type_cache[key] = type_name
@@ -1190,8 +1029,7 @@ class Node:
         type_name = self._ensure_registered_type(msg_cls)
         if not type_name:
             return None
-        topic_obj, owned = self._create_topic(metadata_topic, type_name)
-        self._topics[metadata_topic] = (topic_obj, owned)
+        topic_obj, _ = self._create_topic(metadata_topic, type_name)
         try:
             pub = Publisher(self._participant, topic_obj, qos, msg_ctor=msg_cls, msg_module=mod, pubsub_cls=pubsub_cls)
         except Exception:
@@ -1213,8 +1051,7 @@ class Node:
         type_name = self._ensure_registered_type(msg_cls)
         if not type_name:
             return None
-        topic_obj, owned = self._create_topic(metadata_topic, type_name)
-        self._topics[metadata_topic] = (topic_obj, owned)
+        topic_obj, _ = self._create_topic(metadata_topic, type_name)
 
         def on_metadata(msg):
             callback(get_string_data(msg))
@@ -1236,8 +1073,8 @@ class Node:
             )
         except Exception:
             return None
-        self._cuda_ipc_metadata_subscriptions.append(sub)
         self._track_entity(self._subscriptions, sub)
+        self._metadata_subscriptions.setdefault(callback.__self__, []).append(sub)
         return sub
 
     def _create_shared_memory_metadata_publisher(self, source_topic: str, qos: QoSProfile) -> Publisher | None:
@@ -1256,8 +1093,7 @@ class Node:
         type_name = self._ensure_registered_type(msg_cls)
         if not type_name:
             return None
-        topic_obj, owned = self._create_topic(metadata_topic, type_name)
-        self._topics[metadata_topic] = (topic_obj, owned)
+        topic_obj, _ = self._create_topic(metadata_topic, type_name)
         try:
             pub = Publisher(self._participant, topic_obj, qos, msg_ctor=msg_cls, msg_module=mod, pubsub_cls=pubsub_cls)
         except Exception:
@@ -1279,8 +1115,7 @@ class Node:
         type_name = self._ensure_registered_type(msg_cls)
         if not type_name:
             return None
-        topic_obj, owned = self._create_topic(metadata_topic, type_name)
-        self._topics[metadata_topic] = (topic_obj, owned)
+        topic_obj, _ = self._create_topic(metadata_topic, type_name)
 
         def on_metadata(msg):
             callback(get_string_data(msg))
@@ -1302,8 +1137,8 @@ class Node:
             )
         except Exception:
             return None
-        self._shm_metadata_subscriptions.append(sub)
         self._track_entity(self._subscriptions, sub)
+        self._metadata_subscriptions.setdefault(callback.__self__, []).append(sub)
         return sub
 
     def _configure_cuda_ipc_publisher(self, pub: Publisher, resolved_topic: str, qos: QoSProfile) -> None:
@@ -1329,7 +1164,10 @@ class Node:
             from .shared_memory import shared_memory_metadata_topic
             metadata_pub = self._create_shared_memory_metadata_publisher(resolved_topic, qos)
             if metadata_pub is not None:
-                pub._set_shared_memory_metadata_publisher(metadata_pub, shared_memory_metadata_topic(resolved_topic))
+                pub._set_shared_memory_metadata_publisher(
+                    metadata_pub, shared_memory_metadata_topic(resolved_topic),
+                    domain_id=self.context.get_domain_id(),
+                )
         except Exception:
             pass
 
@@ -1337,17 +1175,14 @@ class Node:
         try:
             from .shared_memory import shared_memory_metadata_topic
             metadata_topic = shared_memory_metadata_topic(resolved_topic)
-            sub._set_shared_memory_topic(metadata_topic)
+            sub._set_shared_memory_topic(metadata_topic, domain_id=self.context.get_domain_id())
             self._create_shared_memory_metadata_subscription(resolved_topic, qos, sub._update_shared_memory_metadata)
         except Exception:
             pass
 
     # ------------- internal helpers -----------------
     def _create_topic(self, name: str, type_name: str):
-        # Reuse already created topics per name when possible to avoid duplicate registration
-        existing = self._topics.get(name)
-        if existing:
-            return existing
+        # The shared cache also checks that the requested DDS type matches.
         return get_or_create_topic(self._participant, name, type_name)
 
     # ---- executor enqueue/dequeue -------------------------------------------------
@@ -1458,7 +1293,7 @@ class Node:
 
 
 # --- Module-level helpers to mirror rclpy API --------------------------------
-def create_node(name: str, **kwargs) -> Node:
+def create_node(name: Optional[str] = None, **kwargs) -> Node:
     return Node(name, **kwargs)
 
 

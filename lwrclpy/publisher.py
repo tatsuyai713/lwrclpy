@@ -16,6 +16,7 @@ from .message_utils import clone_message, expose_callable_fields, _assign
 from .message_utils import _buffer_view, _copy_val, _get_field_names, _get_value, _is_swig_vector
 from .duration import Duration
 from .utils import (
+    TOPIC_PREFIX,
     _matched_handle_count,
     _matched_status_count,
     _pubsub_type_is_plain,
@@ -155,7 +156,7 @@ def _disable_data_sharing_on_writer(wq: "fastdds.DataWriterQos") -> None:
 class _LoanedMessage(Generic[T]):
     """Internal wrapper for a DataWriter loaned sample."""
 
-    __slots__ = ("_publisher", "_msg", "_from_middleware", "_published", "_addr", "_released")
+    __slots__ = ("_publisher", "_msg", "_from_middleware", "_published", "_addr", "_released", "_publishing")
 
     def __init__(self, publisher: "Publisher", msg: T, from_middleware: bool, addr: int = 0):
         object.__setattr__(self, "_publisher", publisher)
@@ -164,6 +165,7 @@ class _LoanedMessage(Generic[T]):
         object.__setattr__(self, "_published", False)
         object.__setattr__(self, "_addr", int(addr or 0))
         object.__setattr__(self, "_released", False)
+        object.__setattr__(self, "_publishing", False)
         publisher._register_loan()
 
     def __getattr__(self, name):
@@ -245,13 +247,13 @@ class Publisher:
         self._cuda_ipc_metadata_pub = None
         self._cuda_ipc_topic_name = ""
         self._cuda_ipc_keepalive = {}
-        self._cuda_ipc_keepalive_limit = env_int("LWRCLPY_CUDA_IPC_KEEPALIVE", 32)
+        self._cuda_ipc_keepalive_limit = env_int("LWRCLPY_CUDA_IPC_KEEPALIVE", 32, minimum=1)
         self._cuda_ipc_sequence = 0
         self._cuda_ipc_lock = threading.Lock()
         self._shm_metadata_pub = None
         self._shm_topic_name = ""
         self._shm_keepalive = {}
-        self._shm_keepalive_limit = env_int("LWRCLPY_SHM_KEEPALIVE", 32)
+        self._shm_keepalive_limit = env_int("LWRCLPY_SHM_KEEPALIVE", 32, minimum=1)
         self._shm_sequence = 0
         self._shm_lock = threading.Lock()
         self._auto_shm_threshold = env_int("LWRCLPY_AUTO_SHM_THRESHOLD", 256 * 1024)
@@ -299,11 +301,28 @@ class Publisher:
         if self._writer is None:
             raise RuntimeError("Failed to create DataWriter")
 
+    @property
+    def topic_name(self) -> str:
+        """Fully qualified ROS topic name without the DDS transport prefix."""
+        name = self.get_topic_name()
+        if not getattr(self._qos_profile, "avoid_ros_namespace_conventions", False):
+            name = name.removeprefix(TOPIC_PREFIX)
+        return "/" + name.lstrip("/")
+
+    @property
+    def msg_type(self):
+        return self._msg_ctor
+
+    @property
+    def qos_profile(self) -> QoSProfile:
+        return self._qos_profile
+
     def _set_cuda_ipc_metadata_publisher(self, publisher, topic_name: str) -> None:
         self._cuda_ipc_metadata_pub = publisher
         self._cuda_ipc_topic_name = topic_name
 
-    def _set_shared_memory_metadata_publisher(self, publisher, topic_name: str) -> None:
+    def _set_shared_memory_metadata_publisher(self, publisher, topic_name: str, *, domain_id=0) -> None:
+        self._shm_domain_id = domain_id
         self._shm_metadata_pub = publisher
         self._shm_topic_name = topic_name
         self._shm_subscriber_count_cache = 0
@@ -333,10 +352,18 @@ class Publisher:
             raise ValueError("loaned message was not borrowed from this publisher")
         self._begin_writer_use()
         try:
-            self._publish_loaned(loaned)
+            # Claim the loan before calling DDS, which may release the GIL.
+            # Only the caller owning the claim may release it on failure.
+            with self._state_lock:
+                if loaned._publishing or loaned._released:
+                    raise RuntimeError("Cannot publish an already used loan")
+                loaned._publishing = True
+            try:
+                self._publish_loaned(loaned)
+            finally:
+                if not loaned._published:
+                    loaned.release()
         finally:
-            if not loaned._published:
-                loaned.release()
             self._end_writer_use()
 
     def publish(self, msg) -> None:
@@ -369,7 +396,48 @@ class Publisher:
                 pass
             self._end_writer_use()
 
-    def _publish_regular_message(self, msg, target_ctor) -> None:
+    def _publish_sample(self, msg, related=None):
+        if not hasattr(fastdds, "WriteParams"):
+            self.publish(msg)
+            return None
+        params = fastdds.WriteParams()
+        if related is not None:
+            params.related_sample_identity(related)
+        self._begin_writer_use()
+        try:
+            _materialize_shadow_attributes(msg)
+            try:
+                rc = self._writer.write(msg, params)
+            except TypeError:
+                # Some older bindings only expose write(sample).
+                self._publish_regular_message(msg, self._msg_ctor)
+                return None
+            if not _retcode_is_ok(rc, none_is_ok=True):
+                raise RuntimeError(f"DDS write failed: {rc!r}")
+            self._publish_count += 1
+            # Keep WriteParams alive while using its borrowed sample_identity.
+            return params
+        finally:
+            self._end_writer_use()
+            try:
+                expose_callable_fields(msg)
+            except Exception:
+                # Attribute convenience must not invalidate an already sent request.
+                pass
+
+    def _publish_regular_message(self, msg, target_ctor, allocation=None) -> None:
+        if allocation is not None and allocation.params is not None:
+            if not isinstance(msg, target_ctor):
+                msg = clone_message(msg, target_ctor)
+            # This writer is already held by publish() or publish_shared_memory().
+            params = fastdds.WriteParams()
+            params.related_sample_identity(allocation.params.sample_identity())
+            _materialize_shadow_attributes(msg)
+            rc = self._writer.write(msg, params)
+            if not _retcode_is_ok(rc, none_is_ok=True):
+                raise RuntimeError(f"DDS shared memory signal write failed: {rc!r}")
+            self._publish_count += 1
+            return
         # Fast path: if msg is already the correct SWIG type, apply any
         # rclpy-style shadow attributes in-place and write the same instance.
         if isinstance(msg, target_ctor):
@@ -393,13 +461,11 @@ class Publisher:
             view = _buffer_view(payload)
             if view is None or view.nbytes < self._auto_shm_threshold:
                 continue
-            if not self._publish_shared_memory_metadata(view, field=field):
+            allocation = self._publish_shared_memory_metadata(view, field=field)
+            if not allocation:
                 return False
-            if self._has_remote_or_plain_dds_subscribers(local_shm_subscribers):
-                self._publish_regular_message(msg, target_ctor)
-            else:
-                signal_msg = self._make_shared_memory_signal_message(msg, target_ctor, field)
-                self._publish_regular_message(signal_msg, target_ctor)
+            include_payload = self._has_remote_or_plain_dds_subscribers(local_shm_subscribers)
+            self._write_shared_memory_sample(msg, target_ctor, allocation, include_payload)
             return True
         return False
 
@@ -411,7 +477,7 @@ class Publisher:
             return self._shm_subscriber_count_cache
         try:
             from .shared_memory import count_local_shared_memory_subscribers
-            count = count_local_shared_memory_subscribers(self._shm_topic_name)
+            count = count_local_shared_memory_subscribers(self._shm_topic_name, domain_id=self._shm_domain_id)
         except Exception:
             count = 0
         self._shm_subscriber_count_cache = count
@@ -531,6 +597,10 @@ class Publisher:
         returns False.
         """
 
+        if self._cuda_ipc_metadata_pub is None:
+            # No way to deliver an IPC handle. Keep the ROS payload intact.
+            self.publish(msg)
+            return False
         metadata = None
         try:
             from .cuda_ipc import export_cuda_ipc_metadata
@@ -549,9 +619,11 @@ class Publisher:
             self._record_zero_copy_fallback(exc)
             metadata = None
 
-        if metadata is not None and self._cuda_ipc_metadata_pub is not None:
+        if metadata is not None:
             try:
-                from .cuda_ipc import set_string_data
+                from .cuda_ipc import payload_checksum, set_string_data
+                if publish_ros_payload:
+                    metadata.payload_crc32 = payload_checksum(msg, field)
                 meta_msg = self._cuda_ipc_metadata_pub._msg_ctor()
                 set_string_data(meta_msg, metadata.to_json())
                 self._cuda_ipc_metadata_pub.publish(meta_msg)
@@ -591,19 +663,35 @@ class Publisher:
         """
 
         target_ctor = self._msg_ctor if self._msg_ctor is not None else msg.__class__
-        allocation = self._publish_shared_memory_metadata(payload, field=field)
-        should_publish = allocation is not None or publish_ros_payload
-        if should_publish:
-            self._begin_writer_use()
-            try:
-                if allocation is not None and not publish_ros_payload:
-                    msg = self._make_shared_memory_signal_message(msg, target_ctor, field)
+        self._begin_writer_use()
+        try:
+            allocation = self._publish_shared_memory_metadata(payload, field=field)
+            if allocation is not None:
+                self._write_shared_memory_sample(msg, target_ctor, allocation, publish_ros_payload)
+            elif publish_ros_payload:
                 self._publish_regular_message(msg, target_ctor)
-            finally:
-                self._end_writer_use()
-        return allocation is not None
+            return allocation is not None
+        finally:
+            self._end_writer_use()
+
+    def _write_shared_memory_sample(self, msg, target_ctor, allocation, include_payload):
+        # Only successful writes may displace an earlier sample from the history.
+        try:
+            if not include_payload:
+                msg = self._make_shared_memory_signal_message(msg, target_ctor, allocation.metadata.field)
+            self._publish_regular_message(msg, target_ctor, allocation)
+        except BaseException:
+            allocation.close()
+            raise
+        with self._shm_lock:
+            self._shm_keepalive[allocation.metadata.token] = allocation
+            while len(self._shm_keepalive) > self._shm_keepalive_limit:
+                oldest_token = next(iter(self._shm_keepalive))
+                self._shm_keepalive.pop(oldest_token).close()
 
     def _publish_shared_memory_metadata(self, payload, *, field: str = "data"):
+        if self._shm_metadata_pub is None:
+            return None
         allocation = None
         try:
             from .shared_memory import export_shared_memory_metadata
@@ -619,29 +707,19 @@ class Publisher:
         except Exception:
             allocation = None
 
-        if allocation is not None and self._shm_metadata_pub is None:
-            try:
-                allocation.close()
-            except Exception:
-                pass
-            allocation = None
-
         if allocation is not None:
             try:
                 from .shared_memory import set_string_data, write_latest_metadata
-                try:
-                    write_latest_metadata(allocation.metadata)
-                except Exception:
-                    pass
+                allocation.metadata.correlated = hasattr(fastdds, "WriteParams")
                 meta_msg = self._shm_metadata_pub._msg_ctor()
-                set_string_data(meta_msg, allocation.metadata.to_json())
-                self._shm_metadata_pub.publish(meta_msg)
-                with self._shm_lock:
-                    self._shm_keepalive[allocation.metadata.token] = allocation
-                    while len(self._shm_keepalive) > self._shm_keepalive_limit:
-                        oldest_token = next(iter(self._shm_keepalive))
-                        oldest = self._shm_keepalive.pop(oldest_token)
-                        oldest.close()
+                serialized = allocation.metadata.to_json()
+                set_string_data(meta_msg, serialized)
+                params = self._shm_metadata_pub._publish_sample(meta_msg)
+                if params is not None:
+                    allocation.bind_sample(params, self._shm_domain_id, serialized)
+                else:
+                    allocation.metadata.correlated = False
+                    write_latest_metadata(allocation.metadata, domain_id=self._shm_domain_id)
             except Exception:
                 try:
                     allocation.close()
@@ -738,6 +816,8 @@ class Publisher:
         return _LoanedMessage(self, loaned_msg, from_middleware, addr=loaned_addr)
 
     def _publish_loaned(self, loaned: _LoanedMessage) -> None:
+        if loaned._released:
+            raise RuntimeError("Cannot publish an already released loan")
         msg = loaned._msg
         _materialize_shadow_attributes(msg)
         if self._writer is None:
@@ -762,17 +842,7 @@ class Publisher:
         except RuntimeError:
             return 0
         try:
-            status_method = getattr(self._writer, "get_publication_matched_status", None)
-            if status_method is not None:
-                count = _matched_status_count(status_method, getattr(fastdds, "PublicationMatchedStatus", None))
-                if count is not None:
-                    return count
-            handles_method = getattr(self._writer, "get_matched_subscriptions", None)
-            if handles_method is not None:
-                count = _matched_handle_count(handles_method, getattr(fastdds, "InstanceHandleVector", None))
-                if count is not None:
-                    return count
-            return 0
+            return self._subscription_count_unlocked()
         finally:
             self._end_writer_use()
 
@@ -798,6 +868,12 @@ class Publisher:
             self._begin_writer_use()
         except RuntimeError:
             return False
+        try:
+            return self._wait_for_all_acked(timeout)
+        finally:
+            self._end_writer_use()
+
+    def _wait_for_all_acked(self, timeout) -> bool:
         duration = fastdds.Duration_t()
         if timeout is None:
             set_fastdds_duration(
@@ -818,8 +894,6 @@ class Publisher:
             return _retcode_is_ok(rc, none_is_ok=True)
         except Exception:
             return False
-        finally:
-            self._end_writer_use()
 
     def destroy(self) -> None:
         """Destroy the Fast DDS DataWriter and Publisher owned by this object."""
@@ -871,3 +945,9 @@ class Publisher:
                     delete_publisher(publisher)
             except Exception:
                 pass
+
+    def get_topic_name(self) -> str:
+        try:
+            return self._topic.get_name()
+        except Exception:
+            return getattr(self._topic, "m_topicName", "")

@@ -3,37 +3,15 @@
 import argparse
 
 import cv2
-import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy
 from sensor_msgs.msg import Image
 
-
-def _set_header(msg: Image, stamp, frame_id: str) -> None:
-    hdr = msg.header()
-    st = hdr.stamp()
-    st.sec(getattr(stamp, "sec", 0) if callable(getattr(stamp, "sec", None)) else getattr(stamp, "sec", 0))
-    st.nanosec(
-        getattr(stamp, "nanosec", 0) if callable(getattr(stamp, "nanosec", None)) else getattr(stamp, "nanosec", 0)
-    )
-    hdr.frame_id(frame_id)
-
-
-def frame_to_image_msg(frame: np.ndarray, stamp, frame_id="video_frame") -> Image:
-    msg = Image()
-    # attribute-style assignment (rclpy compatible); compat layer maps to SWIG setters
-    msg.header = msg.header() if callable(getattr(msg, "header", None)) else msg.header
-    msg.header.stamp = stamp
-    msg.header.frame_id = frame_id
-    h, w = frame.shape[:2]
-    msg.height = h
-    msg.width = w
-    msg.encoding = "bgr8"
-    msg.is_bigendian = 0
-    msg.step = w * 3
-    msg.data = frame.tobytes()
-    return msg
+if __package__:
+    from .image_conversion import numpy_to_image_msg as frame_to_image_msg
+else:
+    from image_conversion import numpy_to_image_msg as frame_to_image_msg
 
 
 class VideoPublisher(Node):
@@ -67,8 +45,9 @@ class VideoPublisher(Node):
         msg = frame_to_image_msg(frame, stamp)
         self.publisher.publish(msg)
         # Log sparingly
-        if self.cap.get(cv2.CAP_PROP_POS_FRAMES) <= 5 or int(self.cap.get(cv2.CAP_PROP_POS_FRAMES)) % 30 == 0:
-            self.get_logger().info(f"Published frame {int(self.cap.get(cv2.CAP_PROP_POS_FRAMES))}")
+        index = int(self.cap.get(cv2.CAP_PROP_POS_FRAMES))
+        if index <= 5 or index % 30 == 0:
+            self.get_logger().info(f"Published frame {index}")
 
 
 def main():
@@ -76,15 +55,18 @@ def main():
     parser.add_argument("--video", "-v", required=True, help="Path to the video file (MP4/MOV)")
     parser.add_argument("--topic", "-t", default="video/image_raw", help="Topic name to publish frames")
     parser.add_argument("--rate", "-r", type=float, default=24.0, help="Publish rate in Hz (default: 24)")
-    parser.add_argument("--scale", "-s", type=float, default=0.5, help="Scale factor to downsample frames (default: 0.1)")
+    parser.add_argument("--scale", "-s", type=float, default=0.5, help="Scale factor to downsample frames (default: %(default)s)")
     args = parser.parse_args()
 
     rclpy.init()
+    node = None
     try:
         node = VideoPublisher(args.video, args.topic, args.rate, args.scale)
         rclpy.spin(node)
     finally:
-        node.destroy_node()
+        if node is not None:
+            node.cap.release()
+            node.destroy_node()
         rclpy.shutdown()
 
 

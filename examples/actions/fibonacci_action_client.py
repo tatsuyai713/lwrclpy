@@ -20,20 +20,20 @@ class FibonacciActionClient(Node):
         self._timer = self.create_timer(1.0, self._check_timeout)
 
     def _check_timeout(self):
-        if self._send_time and (time.time() - self._send_time) > self._timeout_sec:
+        if self._send_time and (time.monotonic() - self._send_time) > self._timeout_sec:
             self.get_logger().error(f"Action timed out after {self._timeout_sec}s")
             rclpy.shutdown()
 
     def send_goal(self, order: int):
         self.get_logger().info("Waiting for action server (DDS discovery)...")
-        # Wait for DDS discovery between processes (longer on macOS)
-        time.sleep(6.0)
+        if not self._action_client.wait_for_server(timeout_sec=20.0):
+            raise TimeoutError("Fibonacci action server unavailable")
 
         goal_msg = Fibonacci.Goal()
         goal_msg.order = order
         self.get_logger().info(f"Sending goal request order={order}")
 
-        self._send_time = time.time()
+        self._send_time = time.monotonic()
         send_goal_future = self._action_client.send_goal_async(
             goal_msg,
             feedback_callback=self.feedback_callback,

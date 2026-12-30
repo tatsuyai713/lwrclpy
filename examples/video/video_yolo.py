@@ -12,6 +12,11 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
 from ultralytics import YOLO
 
+if __package__:
+    from .image_conversion import numpy_to_image_msg
+else:
+    from image_conversion import numpy_to_image_msg
+
 
 def default_device() -> str:
     if torch.backends.mps.is_available():
@@ -21,29 +26,8 @@ def default_device() -> str:
     return "cpu"
 
 
-def _set_header(msg: Image, stamp, frame_id: str) -> None:
-    hdr = msg.header()
-    st = hdr.stamp()
-    st.sec(getattr(stamp, "sec", 0) if callable(getattr(stamp, "sec", None)) else getattr(stamp, "sec", 0))
-    st.nanosec(
-        getattr(stamp, "nanosec", 0) if callable(getattr(stamp, "nanosec", None)) else getattr(stamp, "nanosec", 0)
-    )
-    hdr.frame_id(frame_id)
-
-
 def frame_to_image_msg(frame: np.ndarray, stamp, frame_id: str = "camera_frame"):
-    msg = Image()
-    msg.header = msg.header() if callable(getattr(msg, "header", None)) else msg.header
-    msg.header.stamp = stamp
-    msg.header.frame_id = frame_id
-    h, w = frame.shape[:2]
-    msg.height = h
-    msg.width = w
-    msg.encoding = "bgr8"
-    msg.is_bigendian = 0
-    msg.step = w * 3
-    msg.data = frame.tobytes()
-    return msg
+    return numpy_to_image_msg(frame, stamp, frame_id)
 
 
 class VideoYoloNode(Node):
@@ -109,12 +93,16 @@ def main():
     args = parser.parse_args()
 
     rclpy.init()
+    node = None
     try:
         node = VideoYoloNode(video_path=args.video, model_path=args.model, device=args.device, publish_rate=args.rate)
         executor = SingleThreadedExecutor()
         executor.add_node(node)
         executor.spin()
     finally:
+        if node is not None:
+            node.cap.release()
+            node.destroy_node()
         rclpy.shutdown()
 
 

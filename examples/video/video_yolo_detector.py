@@ -2,12 +2,16 @@
 
 import argparse
 
-import numpy as np
 import rclpy
+from lwrclpy.message_utils import _get_value
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
-from ultralytics import YOLO
+
+if __package__:
+    from .image_conversion import image_msg_to_numpy, numpy_to_image_msg
+else:
+    from image_conversion import image_msg_to_numpy, numpy_to_image_msg
 
 
 def default_device() -> str:
@@ -23,23 +27,10 @@ def default_device() -> str:
     return "cpu"
 
 
-def image_msg_to_numpy(msg: Image) -> np.ndarray:
-    return np.frombuffer(msg.data, np.uint8).reshape((msg.height, msg.width, 3))
-
-
-def numpy_to_image_msg(frame: np.ndarray, stamp, frame_id="video_frame") -> Image:
-    msg = Image()
-    msg.header.stamp = stamp
-    msg.header.frame_id = frame_id
-    msg.height, msg.width = frame.shape[:2]
-    msg.encoding = "bgr8"
-    msg.step = frame.shape[1] * 3
-    msg.data = frame.tobytes()
-    return msg
-
-
 class VideoYoloDetector(Node):
     def __init__(self, in_topic: str, out_topic: str, model_path: str, device: str):
+        from ultralytics import YOLO
+
         super().__init__("mac_video_yolo_detector")
         self.model = YOLO(model_path)
         self.device = device
@@ -54,10 +45,17 @@ class VideoYoloDetector(Node):
         self._count += 1
         if self._count <= 5 or self._count % 30 == 0:
             self.get_logger().info(f"Received frame {self._count}")
-        frame = image_msg_to_numpy(msg)
+        try:
+            frame = image_msg_to_numpy(msg)
+        except (TypeError, ValueError, OverflowError) as exc:
+            self.get_logger().warning(f"Skipping invalid image: {exc}", throttle_duration_sec=1.0)
+            return
         results = self.model(frame, verbose=False, device=self.device)[0]
         annotated = results.plot()
-        annotated_msg = numpy_to_image_msg(annotated, msg.header.stamp)
+        header = _get_value(msg, "header")
+        annotated_msg = numpy_to_image_msg(
+            annotated, _get_value(header, "stamp"), _get_value(header, "frame_id")
+        )
         self.publisher.publish(annotated_msg)
         if self._count <= 5 or self._count % 30 == 0:
             self.get_logger().info(f"Published annotated frame {self._count}")
@@ -92,11 +90,13 @@ def main():
     args = parser.parse_args()
 
     rclpy.init()
+    node = None
     try:
         node = VideoYoloDetector(args.input_topic, args.output_topic, args.model, args.device)
         rclpy.spin(node)
     finally:
-        node.destroy_node()
+        if node is not None:
+            node.destroy_node()
         rclpy.shutdown()
 
 

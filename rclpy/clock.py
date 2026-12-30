@@ -1,3 +1,3 @@
-from lwrclpy.clock import Clock, ClockType, JumpHandle, JumpThreshold, TimeJump
+from lwrclpy.clock import Clock, ClockChange, ClockType, JumpHandle, JumpThreshold, TimeJump
 
-__all__ = ["Clock", "ClockType", "JumpHandle", "JumpThreshold", "TimeJump"]
+__all__ = ["Clock", "ClockChange", "ClockType", "JumpHandle", "JumpThreshold", "TimeJump"]

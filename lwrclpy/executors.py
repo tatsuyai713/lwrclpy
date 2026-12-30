@@ -9,7 +9,7 @@ import traceback
 from typing import Iterable, Optional, List
 from collections import deque
 from ._async import run_coroutine
-from .context import ok
+from .context import get_default_context
 from .future import Future
 
 
@@ -22,11 +22,18 @@ class _ExecutorWakeEvent:
     def __init__(self):
         self._condition = threading.Condition()
         self._generation = 0
+        self._filtered_waiters = 0
 
-    def set(self):
+    def set(self, *, broadcast=False):
         with self._condition:
             self._generation += 1
-            self._condition.notify_all()
+            # A queued node callback or task can only be taken once. Waking
+            # every worker would make each one rescan all nodes for that item.
+            # A waiter restricted to other nodes cannot handle this callback.
+            if broadcast or self._filtered_waiters:
+                self._condition.notify_all()
+            else:
+                self._condition.notify()
 
     def clear(self):
         # Kept for Event API compatibility.  Wakes are generation based, so
@@ -37,13 +44,20 @@ class _ExecutorWakeEvent:
         with self._condition:
             return self._generation
 
-    def wait(self, timeout: Optional[float] = None, *, since: Optional[int] = None) -> bool:
+    def wait(self, timeout: Optional[float] = None, *, since: Optional[int] = None,
+             filtered: bool = False) -> bool:
         with self._condition:
             if since is None:
                 since = self._generation
             if self._generation != since:
                 return True
-            self._condition.wait(timeout)
+            if filtered:
+                self._filtered_waiters += 1
+            try:
+                self._condition.wait(timeout)
+            finally:
+                if filtered:
+                    self._filtered_waiters -= 1
             return self._generation != since
 
 
@@ -57,7 +71,8 @@ class Executor:
     Thread-safe implementation with proper locking for concurrent access.
     """
 
-    def __init__(self):
+    def __init__(self, *, context=None):
+        self.context = get_default_context() if context is None else context
         self._nodes: List = []
         self._nodes_lock = threading.RLock()
         self._stopped = False
@@ -67,7 +82,10 @@ class Executor:
         self._task_queue = deque()
         self._task_queue_lock = threading.Lock()
 
-    def add_node(self, node):
+    def _context_ok(self):
+        return self.context.ok()
+
+    def add_node(self, node) -> bool:
         with self._nodes_lock:
             if node not in self._nodes:
                 self._nodes.append(node)
@@ -77,7 +95,9 @@ class Executor:
                 # (e.g. a throwaway executor made by module-level spin_once).
                 if getattr(node, "_executor_wake_event", None) is None:
                     node._executor_wake_event = self._wake_event
-                self._wake_event.set()
+                self.wake()
+                return True
+            return False
 
     def remove_node(self, node):
         with self._nodes_lock:
@@ -85,6 +105,7 @@ class Executor:
                 self._nodes.remove(node)
                 if getattr(node, "_executor_wake_event", None) is self._wake_event:
                     node._executor_wake_event = None
+                self.wake()
 
     def get_nodes(self) -> List:
         """Return a copy of the nodes list (thread-safe)."""
@@ -93,8 +114,8 @@ class Executor:
 
     def spin(self):
         try:
-            while ok() and not self._is_stopped():
-                self._spin_once_impl(0.01)
+            while self._context_ok() and not self._is_stopped():
+                self._spin_once_impl()
         except KeyboardInterrupt:
             pass  # Graceful shutdown on SIGINT
         # Gracefully exit when shutdown() was called; do not raise.
@@ -102,9 +123,9 @@ class Executor:
     def spin_once(self, timeout_sec: Optional[float] = None):
         self._spin_once_impl(timeout_sec)
 
-    def _spin_once_impl(self, timeout_sec: Optional[float] = None) -> bool:
+    def _spin_once_impl(self, timeout_sec: Optional[float] = None, *, condition=None) -> bool:
         try:
-            handler, _group, _node = self.wait_for_ready_callbacks(timeout_sec=timeout_sec)
+            handler, _entity, _node = self.wait_for_ready_callbacks(timeout_sec=timeout_sec, condition=condition)
         except StopIteration:
             return False
         try:
@@ -117,18 +138,14 @@ class Executor:
         self._spin_some_impl(timeout_sec)
 
     def _spin_some_impl(self, timeout_sec: Optional[float] = None) -> bool:
-        if not ok() or self._is_stopped():
+        if not self._context_ok() or self._is_stopped():
             return False
-        nodes = self.get_nodes()
-        ran = self._process_all_ready(nodes)
-        if timeout_sec:
-            time.sleep(min(timeout_sec, 0.001))
-        return ran
+        return self._process_all_ready(self.get_nodes())
 
     def shutdown(self, timeout_sec: Optional[float] = None):
         with self._stopped_lock:
             self._stopped = True
-        self._wake_event.set()
+        self.wake()
         self._shutdown_event.set()
         with self._task_queue_lock:
             queued_tasks = list(self._task_queue)
@@ -142,13 +159,15 @@ class Executor:
                 if getattr(node, "_executor_wake_event", None) is self._wake_event:
                     node._executor_wake_event = None
 
+        return True
+
     def _is_stopped(self) -> bool:
         with self._stopped_lock:
             return self._stopped
 
     def wake(self):
-        """Wake the executor from any wait."""
-        self._wake_event.set()
+        """Wake all waiters on topology, future, or shutdown changes."""
+        self._wake_event.set(broadcast=True)
 
     def create_task(self, callback, *args, **kwargs):
         """Queue a callback for executor execution and return a Future.
@@ -176,24 +195,67 @@ class Executor:
             except IndexError:
                 return None
 
-    def _has_executor_tasks(self) -> bool:
-        with self._task_queue_lock:
-            return bool(self._task_queue)
+    def wait_for_ready_callbacks(self, timeout_sec=None, nodes=None, *, condition=None):
+        deadline = _deadline(timeout_sec)
+        while self._context_ok() and not self._is_stopped():
+            # Observe the generation before scanning *both* queues. A wake
+            # during the scan then causes an immediate rescan, even if a new
+            # node or task arrived between the scan and the wait.
+            generation = self._wake_event.generation()
+            if condition is not None and condition():
+                break
+            task = self._pop_executor_task()
+            if task:
+                cb, msg, node, future = task
+                return (lambda: _execute_callback(cb, msg, future=future), None, node)
+            for node in self.get_nodes() if nodes is None else nodes:
+                item = node._pop_callback()
+                if item:
+                    cb, msg, entity, group = _normalize_node_callback_item(item)
+                    return (lambda: _execute_callback(
+                        cb, msg, node=node, entity=entity, group=group), entity, node)
+            # The global context has no shutdown event, so check it periodically.
+            remaining = 0.05 if deadline is None else deadline - time.monotonic()
+            if remaining <= 0 or self._is_stopped():
+                break
+            self._wake_event.wait(min(remaining, 0.05), since=generation, filtered=nodes is not None)
+        raise StopIteration()
 
-    def wait_for_ready_callbacks(self, timeout_sec: Optional[float] = None):
-        task = self._pop_executor_task()
-        if task:
-            cb, msg, node, future = task
-            return (lambda: _execute_callback(cb, msg, future=future), None, node)
-        nodes = self.get_nodes()
-        item = _pop_any_callback(nodes, timeout_sec, self._is_stopped, self._wake_event)
-        if not item:
-            raise StopIteration()
-        cb, msg, node, entity, group = item
-        return (lambda: _execute_callback(cb, msg, node=node, entity=entity, group=group), group, node)
+    def spin_once_until_future_complete(self, future, timeout_sec=None):
+        self._wait_for_future(future, timeout_sec, once=True)
+
+    def spin_until_future_complete(self, future, timeout_sec=None):
+        self._wait_for_future(future, timeout_sec, once=False)
+
+    def _wait_for_future(self, future, timeout_sec, *, once):
+        deadline = _deadline(timeout_sec)
+
+        def wake_on_done(_):
+            self.wake()
+
+        future.add_done_callback(wake_on_done)
+        try:
+            while self._context_ok() and not self._is_stopped() and not future.done():
+                remaining = None if deadline is None else max(0, deadline - time.monotonic())
+                self._spin_once_impl(remaining, condition=future.done)
+                if once or (deadline is not None and time.monotonic() >= deadline):
+                    break
+        finally:
+            remove = getattr(future, "remove_done_callback", None)
+            if remove is not None:
+                remove(wake_on_done)
 
     def _process_all_ready(self, nodes: Iterable):
         ran = False
+        with self._task_queue_lock:
+            count = len(self._task_queue)
+        for _ in range(count):
+            task = self._pop_executor_task()
+            if task is None:
+                break
+            cb, msg, _, future = task
+            _execute_callback(cb, msg, future=future)
+            ran = True
         for node in list(nodes):
             while True:
                 try:
@@ -211,9 +273,6 @@ class Executor:
 class SingleThreadedExecutor(Executor):
     """Runs callbacks sequentially in the calling thread."""
 
-    def __init__(self):
-        super().__init__()
-
 
 class MultiThreadedExecutor(Executor):
     """Processes callbacks concurrently on worker threads."""
@@ -224,8 +283,7 @@ class MultiThreadedExecutor(Executor):
         *,
         context=None,
     ):
-        del context  # compatibility placeholder
-        super().__init__()
+        super().__init__(context=context)
         self._threads: List[threading.Thread] = []
         self._num_threads = num_threads
         self._threads_lock = threading.Lock()
@@ -249,11 +307,11 @@ class MultiThreadedExecutor(Executor):
                 t.start()
                 self._threads.append(t)
         try:
-            while ok() and not self._is_stopped():
+            while self._context_ok() and not self._is_stopped():
                 # Workers own callback processing and the work wake event.
                 # The spin thread only waits for shutdown/external shutdown.
                 self._shutdown_event.wait(timeout=0.5)
-            if not ok() and not self._is_stopped():
+            if not self._context_ok() and not self._is_stopped():
                 raise ExternalShutdownException()
         except KeyboardInterrupt:
             pass  # Graceful shutdown on SIGINT
@@ -261,29 +319,34 @@ class MultiThreadedExecutor(Executor):
             self.shutdown()
 
     def _worker(self):
-        while ok() and not self._is_stopped():
-            task = self._pop_executor_task()
-            if task is not None:
-                cb, msg, _node, future = task
-                _execute_callback(cb, msg, future=future)
-                continue
-            nodes = self.get_nodes()
-            item = _pop_any_callback(nodes, 0.05, self._is_stopped, self._wake_event)
-            if item:
-                cb, msg, node, entity, group = item
-                _execute_callback(cb, msg, node=node, entity=entity, group=group)
+        while self._context_ok() and not self._is_stopped():
+            self._spin_once_impl()
 
-    def shutdown(self, timeout_sec: Optional[float] = None):
+    def shutdown(self, timeout_sec: Optional[float] = None, *, wait_for_threads=True):
+        deadline = _deadline(timeout_sec)
         super().shutdown(timeout_sec)
         with self._threads_lock:
-            for t in self._threads:
-                t.join(timeout=timeout_sec or 0.1)
-            self._threads.clear()
+            threads = list(self._threads)
+        # A worker cannot join itself. Leave joining to spin's finally block
+        # when the callback itself is initiating shutdown.
+        if wait_for_threads and threading.current_thread() not in threads:
+            for thread in threads:
+                remaining = None if deadline is None else max(0, deadline - time.monotonic())
+                thread.join(timeout=remaining)
+        with self._threads_lock:
+            self._threads = [t for t in self._threads if t.is_alive()]
+            return not self._threads
+
+
+def _deadline(timeout_sec):
+    if timeout_sec is None or timeout_sec < 0:
+        return None
+    return time.monotonic() + timeout_sec
 
 
 def spin(node, executor: Optional[Executor] = None):
     if executor is None:
-        executor = SingleThreadedExecutor()
+        executor = SingleThreadedExecutor(context=getattr(node, "context", None))
         executor.add_node(node)
         try:
             executor.spin()
@@ -293,10 +356,7 @@ def spin(node, executor: Optional[Executor] = None):
             executor.remove_node(node)
             executor.shutdown()
     else:
-        added = False
-        if node not in executor.get_nodes():
-            executor.add_node(node)
-            added = True
+        added = executor.add_node(node)
         try:
             executor.spin()
         except KeyboardInterrupt:
@@ -306,22 +366,20 @@ def spin(node, executor: Optional[Executor] = None):
                 executor.remove_node(node)
 
 
-def spin_once(node, timeout_sec: Optional[float] = None):
-    exec_obj = SingleThreadedExecutor()
-    added = False
+def spin_once(node, timeout_sec: Optional[float] = None, *, executor: Optional[Executor] = None):
+    exec_obj = executor if executor is not None else SingleThreadedExecutor(context=getattr(node, "context", None))
+    added = exec_obj.add_node(node)
     try:
-        if node not in exec_obj.get_nodes():
-            exec_obj.add_node(node)
-            added = True
         exec_obj.spin_once(timeout_sec)
     finally:
         if added:
             exec_obj.remove_node(node)
-        exec_obj.shutdown()
+        if executor is None:
+            exec_obj.shutdown()
 
 
 def spin_some(node, timeout_sec: Optional[float] = None):
-    exec_obj = SingleThreadedExecutor()
+    exec_obj = SingleThreadedExecutor(context=getattr(node, "context", None))
     added = False
     try:
         if node not in exec_obj.get_nodes():
@@ -346,20 +404,12 @@ def spin_some(node, timeout_sec: Optional[float] = None):
 
 
 def spin_until_future_complete(node, future, timeout_sec: Optional[float] = None, *, executor: Optional[Executor] = None):
-    start = time.monotonic()
     own_executor = executor is None
-    exec_obj = executor or SingleThreadedExecutor()
-    added = False
-    if node not in exec_obj.get_nodes():
-        exec_obj.add_node(node)
-        added = True
+    exec_obj = SingleThreadedExecutor(context=getattr(node, "context", None)) if own_executor else executor
+    added = exec_obj.add_node(node)
     try:
-        while ok():
-            if future.done():
-                return True
-            exec_obj._spin_once_impl(0.01)
-            if timeout_sec is not None and (time.monotonic() - start) >= timeout_sec:
-                return False
+        exec_obj.spin_until_future_complete(future, timeout_sec)
+        return future.done()
     except KeyboardInterrupt:
         return False  # Graceful shutdown on SIGINT
     finally:
@@ -367,7 +417,6 @@ def spin_until_future_complete(node, future, timeout_sec: Optional[float] = None
             exec_obj.remove_node(node)
         if own_executor:
             exec_obj.shutdown()
-    return False
 
 
 def _run_callbacks_for_node(node):
@@ -418,59 +467,3 @@ def _invoke_callback(cb, msg):
     if inspect.iscoroutine(result):
         return run_coroutine(result)
     return result
-
-
-def _pop_any_callback(nodes: Iterable, timeout_sec: Optional[float], is_stopped_fn, wake_event: Optional[threading.Event] = None):
-    """Pop a callback from any node's queue, with event-driven waking.
-
-    Instead of busy-polling with 1ms sleeps, we wait on the wake_event
-    which is set by Node._enqueue_callback when new work arrives.
-    """
-    start = time.monotonic()
-
-    # Cache the stopped check callable
-    _check_stopped = is_stopped_fn if callable(is_stopped_fn) else (lambda: is_stopped_fn)
-
-    if not ok() or _check_stopped():
-        return None
-
-    while True:
-        wake_generation = None
-        get_generation = getattr(wake_event, "generation", None) if wake_event is not None else None
-        if callable(get_generation):
-            wake_generation = get_generation()
-
-        # Check all nodes for ready callbacks
-        for node in nodes:
-            try:
-                item = node._pop_callback()
-            except Exception:
-                continue
-            if item:
-                cb, msg, entity, group = _normalize_node_callback_item(item)
-                return (cb, msg, node, entity, group)
-
-        # Check stop conditions before sleeping
-        if not ok() or _check_stopped():
-            return None
-
-        # Check timeout
-        if timeout_sec is not None:
-            elapsed = time.monotonic() - start
-            if elapsed >= timeout_sec:
-                return None
-            remaining = timeout_sec - elapsed
-        else:
-            remaining = 0.05  # 50ms default poll interval when no timeout
-
-        # Wait for wake event with up to 50ms cap.  Generation-aware waits
-        # avoid both sticky-event busy loops and lost wake-ups between the
-        # queue scan and the wait call.
-        wait_time = min(remaining, 0.05)
-        if wake_event:
-            if wake_generation is None:
-                wake_event.wait(wait_time)
-            else:
-                wake_event.wait(wait_time, since=wake_generation)
-        else:
-            time.sleep(wait_time)

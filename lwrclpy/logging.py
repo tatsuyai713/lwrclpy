@@ -1,8 +1,13 @@
 import logging
 import os
 import sys
+import threading
+import time
 from enum import IntEnum
+from functools import partialmethod
 from typing import Optional
+
+from .utils import env_int
 
 
 class LoggingSeverity(IntEnum):
@@ -16,123 +21,169 @@ class LoggingSeverity(IntEnum):
     FATAL = 50
 
 
+_LOGGER_STATE_MAX = env_int("LWRCLPY_LOGGER_STATE_MAX", 4096, minimum=1)
+_config_lock = threading.RLock()
 _ros_handler: Optional[logging.Handler] = None
-_configured_loggers = set()
+# Isolate ROS levels and handlers from the host application's logging tree.
+_manager = logging.Manager(logging.RootLogger(logging.INFO))
+
+
+class _RosFormatter(logging.Formatter):
+    def format(self, record):
+        # Python calls these levels WARNING and CRITICAL. Keep the record
+        # unchanged for any additional handlers installed by the application.
+        level = LoggingSeverity(record.levelno).name
+        return f"[{level}] [{record.name}]: {super().format(record)}"
 
 
 def _ensure_ros_handler() -> logging.Handler:
     global _ros_handler
-    if _ros_handler is None:
-        _ros_handler = logging.StreamHandler(sys.stderr)
-        _ros_handler.setFormatter(logging.Formatter("[%(levelname)s] [%(name)s]: %(message)s"))
-    return _ros_handler
+    with _config_lock:
+        if _ros_handler is None:
+            _ros_handler = logging.StreamHandler(sys.stderr)
+            _ros_handler.setFormatter(_RosFormatter())
+        return _ros_handler
 
 
 class RcutilsLogger:
-    """Logger class compatible with rclpy's rcutils logger interface."""
+    """ROS-style logger with per-call-site filtering."""
 
     def __init__(self, name: str):
         self._name = name
-        self._logger = logging.getLogger(name)
-        if name not in _configured_loggers:
-            self._logger.addHandler(_ensure_ros_handler())
-            self._logger.setLevel(logging.DEBUG)
-            self._logger.propagate = False
-            _configured_loggers.add(name)
+        self._filter_lock = threading.Lock()
+        self._filters = {}
+        with _config_lock:
+            self._logger = _manager.getLogger(name)
+            if not _manager.root.handlers:
+                _manager.root.addHandler(_ensure_ros_handler())
 
     @property
     def name(self) -> str:
         return self._name
 
     def set_level(self, level: LoggingSeverity):
-        self._logger.setLevel(level.value if hasattr(level, "value") else level)
+        if isinstance(level, str):
+            level = logging.getLevelName(level.upper())
+        self._logger.setLevel(int(LoggingSeverity(level)))
 
     def get_effective_level(self) -> LoggingSeverity:
-        level = self._logger.getEffectiveLevel()
-        try:
-            return LoggingSeverity(level)
-        except ValueError:
-            return LoggingSeverity.INFO
+        return LoggingSeverity(self._logger.getEffectiveLevel())
 
-    def debug(self, message: str, *args, **kwargs):
-        self._logger.debug(message, *args, **kwargs)
+    def is_enabled_for(self, severity: LoggingSeverity) -> bool:
+        return self._logger.isEnabledFor(int(LoggingSeverity(severity)))
 
-    def info(self, message: str, *args, **kwargs):
-        self._logger.info(message, *args, **kwargs)
+    def get_child(self, name: str = None, *, suffix: str = None) -> "RcutilsLogger":
+        if suffix is not None:
+            if name is not None:
+                raise TypeError("Specify only one of name and suffix")
+            name = suffix
+        if not name:
+            raise ValueError("Child logger name must not be empty")
+        return get_logger(f"{self._name}.{name}" if self._name else name)
 
-    def warn(self, message: str, *args, **kwargs):
-        self._logger.warning(message, *args, **kwargs)
+    def _should_log(self, name, level, once, skip_first, period, clock):
+        # Values in formatted messages often change on every callback. A
+        # source location stays stable and does not retain the caller frame.
+        frame = sys._getframe(1)
+        while frame.f_globals is globals():
+            frame = frame.f_back
+        key = (frame.f_code, frame.f_lasti, name, level)
+        now = None
+        if period is not None:
+            now = time.monotonic_ns() if clock is None else clock.now().nanoseconds
+        with self._filter_lock:
+            if key not in self._filters and len(self._filters) >= _LOGGER_STATE_MAX:
+                del self._filters[next(iter(self._filters))]
+            state = self._filters.setdefault(key, {})
+            if period is not None:
+                last = state.get("last")
+                if last is not None and 0 <= now - last < period * 1e9:
+                    return False
+                state["last"] = now
+            if skip_first and not state.get("skipped"):
+                state["skipped"] = True
+                return False
+            if once:
+                if state.get("logged"):
+                    return False
+                state["logged"] = True
+            return True
 
-    def warning(self, message: str, *args, **kwargs):
-        self._logger.warning(message, *args, **kwargs)
+    def log(self, message, severity=None, *args, name=None, once=False, skip_first=False,
+            throttle_duration_sec=None, throttle_time_source_type=None, **kwargs) -> bool:
+        # Preserve the original Python logging-style positional order, too.
+        if severity is None:
+            severity = kwargs.pop("level", None)
+        if isinstance(message, int) and isinstance(severity, str):
+            message, severity = severity, message
+        level = int(LoggingSeverity(severity))
+        target = self if name is None or name == self.name else get_logger(name)
+        if not target._logger.isEnabledFor(level):
+            return False
+        if once or skip_first or throttle_duration_sec is not None:
+            if not self._should_log(target.name, level, once, skip_first,
+                                    throttle_duration_sec, throttle_time_source_type):
+                return False
+        target._logger.log(level, message, *args, **kwargs)
+        return True
 
-    def error(self, message: str, *args, **kwargs):
-        self._logger.error(message, *args, **kwargs)
+    def _throttle(self, severity, period, message, *args, **kwargs):
+        return self.log(message, severity, *args, throttle_duration_sec=period, **kwargs)
 
-    def fatal(self, message: str, *args, **kwargs):
-        self._logger.critical(message, *args, **kwargs)
+    def debug(self, message, *args, **kwargs):
+        return self.log(message, LoggingSeverity.DEBUG, *args, **kwargs)
 
-    def critical(self, message: str, *args, **kwargs):
-        self._logger.critical(message, *args, **kwargs)
+    debug_once = partialmethod(debug, once=True)
+    debug_skipfirst = partialmethod(debug, skip_first=True)
+    debug_throttle = partialmethod(_throttle, LoggingSeverity.DEBUG)
 
-    def log(self, level: int, message: str, *args, **kwargs):
-        self._logger.log(level, message, *args, **kwargs)
+    def info(self, message, *args, **kwargs):
+        return self.log(message, LoggingSeverity.INFO, *args, **kwargs)
 
-    def get_child(self, suffix: str) -> "RcutilsLogger":
-        return RcutilsLogger(f"{self._name}.{suffix}")
+    info_once = partialmethod(info, once=True)
+    info_skipfirst = partialmethod(info, skip_first=True)
+    info_throttle = partialmethod(_throttle, LoggingSeverity.INFO)
 
-    def debug_throttle(self, period: float, message: str, *args, **kwargs):
-        self.debug(message, *args, **kwargs)
+    def warning(self, message, *args, **kwargs):
+        return self.log(message, LoggingSeverity.WARN, *args, **kwargs)
 
-    def info_throttle(self, period: float, message: str, *args, **kwargs):
-        self.info(message, *args, **kwargs)
+    warning_once = partialmethod(warning, once=True)
+    warning_skipfirst = partialmethod(warning, skip_first=True)
+    warning_throttle = partialmethod(_throttle, LoggingSeverity.WARN)
 
-    def warn_throttle(self, period: float, message: str, *args, **kwargs):
-        self.warn(message, *args, **kwargs)
+    def error(self, message, *args, **kwargs):
+        return self.log(message, LoggingSeverity.ERROR, *args, **kwargs)
 
-    def warning_throttle(self, period: float, message: str, *args, **kwargs):
-        self.warning(message, *args, **kwargs)
+    error_once = partialmethod(error, once=True)
+    error_skipfirst = partialmethod(error, skip_first=True)
+    error_throttle = partialmethod(_throttle, LoggingSeverity.ERROR)
 
-    def error_throttle(self, period: float, message: str, *args, **kwargs):
-        self.error(message, *args, **kwargs)
+    def fatal(self, message, *args, **kwargs):
+        return self.log(message, LoggingSeverity.FATAL, *args, **kwargs)
 
-    def debug_once(self, message: str, *args, **kwargs):
-        self.debug(message, *args, **kwargs)
+    fatal_once = partialmethod(fatal, once=True)
+    fatal_skipfirst = partialmethod(fatal, skip_first=True)
+    fatal_throttle = partialmethod(_throttle, LoggingSeverity.FATAL)
 
-    def info_once(self, message: str, *args, **kwargs):
-        self.info(message, *args, **kwargs)
-
-    def warn_once(self, message: str, *args, **kwargs):
-        self.warn(message, *args, **kwargs)
-
-    def warning_once(self, message: str, *args, **kwargs):
-        self.warning(message, *args, **kwargs)
-
-    def error_once(self, message: str, *args, **kwargs):
-        self.error(message, *args, **kwargs)
-
-    def debug_skipfirst(self, message: str, *args, **kwargs):
-        self.debug(message, *args, **kwargs)
-
-    def info_skipfirst(self, message: str, *args, **kwargs):
-        self.info(message, *args, **kwargs)
-
-    def warn_skipfirst(self, message: str, *args, **kwargs):
-        self.warn(message, *args, **kwargs)
-
-    def warning_skipfirst(self, message: str, *args, **kwargs):
-        self.warning(message, *args, **kwargs)
-
-    def error_skipfirst(self, message: str, *args, **kwargs):
-        self.error(message, *args, **kwargs)
+    warn = warning
+    warn_once = warning_once
+    warn_skipfirst = warning_skipfirst
+    warn_throttle = warning_throttle
+    critical = fatal
 
 
 def get_logger(name: str) -> RcutilsLogger:
+    if not name:
+        raise ValueError("Logger name must not be empty")
     return RcutilsLogger(name)
 
 
 def set_logger_level(name: str, level: LoggingSeverity):
     get_logger(name).set_level(level)
+
+
+def get_logger_level(name: str) -> LoggingSeverity:
+    return LoggingSeverity(get_logger(name)._logger.level)
 
 
 def get_logger_effective_level(name: str) -> LoggingSeverity:
@@ -144,25 +195,25 @@ def get_logging_directory() -> str:
 
 
 def initialize():
-    _ensure_ros_handler()
+    with _config_lock:
+        _manager.root.addHandler(_ensure_ros_handler())
 
 
 def shutdown():
     global _ros_handler
-    handler = _ros_handler
-    if handler is None:
-        return
-    for name in list(_configured_loggers):
-        logging.getLogger(name).removeHandler(handler)
-    handler.close()
-    _configured_loggers.clear()
-    _ros_handler = None
+    with _config_lock:
+        if _ros_handler is None:
+            return
+        _manager.root.removeHandler(_ros_handler)
+        _ros_handler.close()
+        _ros_handler = None
 
 
 __all__ = [
     "LoggingSeverity",
     "RcutilsLogger",
     "get_logger",
+    "get_logger_level",
     "get_logger_effective_level",
     "get_logging_directory",
     "initialize",

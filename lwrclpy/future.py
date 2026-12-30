@@ -110,10 +110,9 @@ class Future(Generic[T]):
     def remove_done_callback(self, callback: Callable[["Future[T]"], None]) -> int:
         """Remove a callback. Returns number of callbacks removed."""
         with self._lock:
-            count = self._callbacks.count(callback)
-            while callback in self._callbacks:
-                self._callbacks.remove(callback)
-            return count
+            before = len(self._callbacks)
+            self._callbacks = [cb for cb in self._callbacks if cb != callback]
+            return before - len(self._callbacks)
 
     def _run_callbacks(self):
         """Run all registered callbacks."""
@@ -156,22 +155,13 @@ class Future(Generic[T]):
                 # Event loop might be closed
                 pass
         
-        # Add callback if not already done
         if not self.done():
             self.add_done_callback(on_done)
-        
-        # If already done, return immediately
-        if self.done():
-            with self._lock:
-                if self._cancelled:
-                    raise asyncio.CancelledError("Future was cancelled")
-                if self._exception:
-                    raise self._exception
-                return _expose_result_fields(self._result)
-        
-        # Wait for completion
-        await async_event.wait()
-        
+            try:
+                await async_event.wait()
+            finally:
+                self.remove_done_callback(on_done)
+
         with self._lock:
             if self._cancelled:
                 raise asyncio.CancelledError("Future was cancelled")

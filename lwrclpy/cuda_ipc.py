@@ -16,18 +16,16 @@ import uuid
 from dataclasses import dataclass, asdict
 from typing import Any
 
+from .utils import metadata_topic_key
+
 
 _CUDA_ATTR = "_lwrclpy_cuda_ipc_buffers"
-
-
-def _sanitize_topic_name(topic_name: str) -> str:
-    return "".join(ch if ch.isalnum() else "_" for ch in topic_name).strip("_") or "root"
 
 
 def cuda_metadata_topic(topic_name: str) -> str:
     """Return the hidden DDS topic name for CUDA IPC metadata."""
 
-    return f"rt/_lwrclpy/cuda_ipc/{_sanitize_topic_name(topic_name)}"
+    return f"rt/_lwrclpy/cuda_ipc/{metadata_topic_key(topic_name)}"
 
 
 def _to_jsonable(value):
@@ -53,6 +51,7 @@ class CudaIpcMetadata:
     owner_pid: int
     created_ns: int
     sequence_number: int = 0
+    payload_crc32: int | None = None
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), separators=(",", ":"))
@@ -78,7 +77,19 @@ class CudaIpcMetadata:
             owner_pid=int(data.get("owner_pid", 0)),
             created_ns=int(data.get("created_ns", 0)),
             sequence_number=int(data.get("sequence_number", 0)),
+            payload_crc32=data.get("payload_crc32"),
         )
+
+
+def payload_checksum(msg: Any, field: str) -> int | None:
+    """Identify stale dual-publish metadata without reading device memory."""
+    from zlib import crc32
+    from .message_utils import _buffer_view, _get_value
+
+    view = _buffer_view(_get_value(msg, field))
+    if view is None or not view.c_contiguous or not view.nbytes:
+        return None
+    return crc32(view)
 
 
 class CudaIpcBuffer:

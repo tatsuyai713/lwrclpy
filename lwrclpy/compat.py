@@ -2,6 +2,48 @@ from types import ModuleType
 import inspect
 
 
+class _ScalarField:
+    """Keep the generated getter/setter callable alongside numeric or text access."""
+
+    def __new__(cls, value, owner, accessor):
+        obj = super().__new__(cls, value)
+        obj._owner = owner
+        obj._accessor = accessor
+        return obj
+
+    def __call__(self, *args):
+        return self._accessor(self._owner, *args)
+
+    def __reduce__(self):
+        return self._base, (self._base(self),)
+
+
+class _IntegerField(_ScalarField, int):
+    _base = int
+
+
+class _FloatField(_ScalarField, float):
+    _base = float
+
+
+class _StringField(_ScalarField, str):
+    _base = str
+
+
+_SCALAR_FIELDS = {int: _IntegerField, float: _FloatField, str: _StringField}
+
+
+def _scalar_field(value, owner, accessor):
+    return _SCALAR_FIELDS[type(value)](value, owner, accessor)
+
+
+def _time_property(accessor):
+    def read(instance):
+        return _IntegerField(accessor(instance), instance, accessor)
+
+    return property(read, accessor)
+
+
 def _is_swig_sequence_instance(value) -> bool:
     type_name = type(value).__name__.lower()
     if "vector" in type_name or "array" in type_name:
@@ -28,6 +70,7 @@ def _patch_message_class(cls):
         return
 
     simple_fields = []
+    scalar_only = True
     for name in dir(inst):
         if name.startswith("_"):
             continue
@@ -45,7 +88,9 @@ def _patch_message_class(cls):
         except Exception:
             pass
         try:
-            attr()
+            value = attr()
+            if type(value) not in (int, float, bool, str):
+                scalar_only = False
         except TypeError:
             continue
         except Exception:
@@ -66,8 +111,21 @@ def _patch_message_class(cls):
                 if not n.startswith("_") and n not in _SKIP_FIELDS
             )
             _field_names_cache[cls] = all_fields
+        # Only omit buffer endpoints if every public field was identified.
+        if scalar_only and tuple(simple_fields) == _field_names_cache[cls]:
+            cls.__lwrclpy_scalar_only__ = True
     except Exception:
         pass
+
+    parameter_arrays = set()
+    if cls_name == "ParameterValue" and cls.__module__.startswith("rcl_interfaces."):
+        from .parameters import ParameterType, _VALUE_FIELDS, _parameter_array_accessor
+        for type_ in (ParameterType.BYTE_ARRAY, ParameterType.INTEGER_ARRAY, ParameterType.DOUBLE_ARRAY):
+            field = _VALUE_FIELDS[type_]
+            if field in simple_fields:
+                parameter_arrays.add(field)
+                setattr(cls, field, _parameter_array_accessor(getattr(cls, field), type_))
+        cls.__lwrclpy_parameter_arrays__ = parameter_arrays
 
     def __getattr__(self, name):
         if name in simple_fields:
@@ -80,6 +138,11 @@ def _patch_message_class(cls):
         raise AttributeError(name)
 
     def __setattr__(self, name, value):
+        if name in parameter_arrays:
+            # Invalid typed data must not fall through to a Python attribute
+            # shadowing different contents in the native ParameterValue.
+            getattr(cls, name)(self, value)
+            return
         if name in simple_fields:
             try:
                 attr = object.__getattribute__(self, name)
@@ -98,6 +161,10 @@ def _patch_message_class(cls):
         cls.__getattr__ = __getattr__
     if "__setattr__" not in cls.__dict__:
         cls.__setattr__ = __setattr__
+    if cls_name in ("Time", "Duration") and cls.__module__.startswith("builtin_interfaces.msg"):
+        for field in ("sec", "nanosec"):
+            if field in simple_fields and callable(getattr(cls, field, None)):
+                setattr(cls, field, _time_property(getattr(cls, field)))
     setattr(cls, "__lwrclpy_attr_patched__", True)
 
 
@@ -114,8 +181,17 @@ def _patch_module(mod: ModuleType):
         if isinstance(obj, type):
             _patch_message_class(obj)
             patch_kwargs = globals().get("_patch_kwargs_init")
-            if callable(patch_kwargs) and not obj.__name__.endswith("PubSubType"):
+            if (callable(patch_kwargs) and not obj.__name__.endswith("PubSubType")
+                    and not (hasattr(obj, "thisown") and hasattr(obj, "__iter__"))):
                 patch_kwargs(obj)
+
+
+def _patch_service_module(module):
+    # Service wrappers expose Request/Response classes with SWIG setters.
+    for cls in tuple(vars(module).values()):
+        if (isinstance(cls, type) and cls.__name__.endswith(("_Request", "_Response"))
+                and hasattr(cls, "thisown")):
+            _patch_kwargs_init(cls, service=True)
 
 
 def patch_known_message_modules():
@@ -131,6 +207,8 @@ def patch_loaded_msg_modules():
             continue
         if name.endswith(".msg") or ".msg." in name:
             _patch_module(module)
+        elif name.endswith(".srv") or ".srv." in name:
+            _patch_service_module(module)
 
 
 def install_message_import_hook():
@@ -145,18 +223,17 @@ def install_message_import_hook():
     def _lwrclpy_import(name, globals=None, locals=None, fromlist=(), level=0):
         module = original_import(name, globals, locals, fromlist, level)
         try:
-            candidates = {name}
-            if fromlist:
-                candidates.update(f"{name}.{item}" for item in fromlist if isinstance(item, str))
-            for candidate in candidates:
-                if candidate.endswith(".msg") or ".msg." in candidate:
-                    loaded = sys.modules.get(candidate)
+            package = name.partition(".")[0]
+            # Skip unrelated imports without allocating a set of every name
+            # in fromlist. Generated classes can also be imported by submodule.
+            for suffix, patch in ((".msg", _patch_module), (".srv", _patch_service_module)):
+                root = package + suffix
+                if name == package or name == root or name.startswith(root + "."):
+                    loaded = sys.modules.get(root)
                     if loaded is not None:
-                        _patch_module(loaded)
-            package = name.split(".")[0]
-            msg_module = sys.modules.get(f"{package}.msg")
-            if msg_module is not None:
-                _patch_module(msg_module)
+                        patch(loaded)
+                    if name.startswith(root + ".") and name in sys.modules:
+                        patch(sys.modules[name])
         except Exception:
             pass
         return module
@@ -174,7 +251,7 @@ def ensure_common_interface_constants():
     patch_loaded_msg_modules()
 
 
-def _patch_kwargs_init(cls):
+def _patch_kwargs_init(cls, *, service=False):
     """Allow msg classes to accept kwargs and assign via setters/attributes."""
     if getattr(cls, "__lwrclpy_kwargs_patched__", False):
         return
@@ -183,6 +260,16 @@ def _patch_kwargs_init(cls):
         return
 
     def _patched_init(self, *args, **kwargs):
+        if service:
+            _orig_init(self, *args)
+            for name, value in kwargs.items():
+                setter = getattr(cls, name, None)
+                if name.startswith("_") or not callable(setter):
+                    raise TypeError(f"Unknown field {cls.__name__}.{name}")
+                setter(self, value)
+                # Preserve the attribute convention used by unpatched srv classes.
+                setattr(self, name, value)
+            return
         try:
             _orig_init(self, *args)
         except Exception:
@@ -190,8 +277,13 @@ def _patch_kwargs_init(cls):
                 _orig_init(self)
             except Exception:
                 pass
+        if not kwargs:
+            return
         from .message_utils import _assign  # local import to avoid cycles
         for k, v in kwargs.items():
+            if k in getattr(cls, "__lwrclpy_parameter_arrays__", ()):
+                setattr(self, k, v)
+                continue
             try:
                 if not _assign(self, k, v):
                     setattr(self, k, v)

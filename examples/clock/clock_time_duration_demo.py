@@ -25,7 +25,7 @@ def main():
     logger.info("--- System Clock ---")
     system_clock = Clock(clock_type=ClockType.SYSTEM_TIME)
     now = system_clock.now()
-    sec, nsec = now.seconds_nanoseconds
+    sec, nsec = now.seconds_nanoseconds()
     logger.info(f"Current system time: {sec}.{nsec:09d} seconds")
     logger.info(f"Nanoseconds: {now.nanoseconds}")
     

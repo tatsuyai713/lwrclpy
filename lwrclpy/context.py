@@ -1,24 +1,25 @@
+import asyncio
 import threading
 import os
 import atexit
 import weakref
 import warnings
 import logging
-from typing import List, Optional, Any
+from typing import Optional, Any
 
 try:
     import fastdds  # type: ignore
 except Exception:
     fastdds = None
 
-__all__ = ["init", "shutdown", "ok", "is_shutdown", "get_participant", "try_shutdown", "Context", "get_domain_id"]
+__all__ = ["init", "shutdown", "ok", "is_shutdown", "get_participant", "try_shutdown", "Context", "get_domain_id", "get_default_context"]
 
 _lock = threading.RLock()
-_initialized = False
-_shutdown_flag = False
-_participant = None
+# Idle contexts need not be retained until process exit. Pin native owners
+# separately until shutdown moves their participants to the retirement list.
+_active_contexts = weakref.WeakSet()
+_native_contexts = set()
 _retired_participants = []
-_tracked_entities: List[weakref.ref] = []  # Track all entities for proper cleanup order
 _atexit_registered = False
 _logger = logging.getLogger(__name__)
 
@@ -44,41 +45,6 @@ def _domain_id_from_env() -> int:
     return 0
 
 
-_domain = _domain_id_from_env()
-
-
-def init(args=None, *, domain_id: Optional[int] = None):
-    """Initialize lwrclpy context.
-    
-    Args:
-        args: Command line arguments (ignored, for compatibility)
-        domain_id: Optional domain ID override
-    """
-    global _initialized, _shutdown_flag, _participant, _domain, _atexit_registered
-    with _lock:
-        if _initialized:
-            return
-        if fastdds is None:
-            raise RuntimeError(
-                "fastdds Python bindings not found. Build Fast-DDS-python and source its setup.bash.")
-        
-        if domain_id is not None:
-            _domain = _parse_domain_id(domain_id)
-            
-        factory = fastdds.DomainParticipantFactory.get_instance()
-        pq = fastdds.DomainParticipantQos()
-        factory.get_default_participant_qos(pq)
-        _participant = factory.create_participant(_domain, pq)
-        if _participant is None:
-            raise RuntimeError("Failed to create DomainParticipant")
-        _initialized = True
-        _shutdown_flag = False
-        
-        if not _atexit_registered:
-            atexit.register(_atexit_shutdown)
-            _atexit_registered = True
-
-
 def _delete_participant(participant) -> None:
     if participant is None or fastdds is None:
         return
@@ -97,222 +63,190 @@ def _delete_participant(participant) -> None:
         _logger.debug("Fast DDS delete_participant failed during shutdown", exc_info=True)
 
 
-def _retire_participant(participant) -> None:
-    if participant is not None:
-        _retired_participants.append(participant)
-
-
-def _delete_retired_participants() -> None:
+def _atexit_shutdown():
+    # Some Fast DDS bindings still have references to the participant after
+    # shutdown. Keep the existing policy of final native deletion at exit.
+    with _lock:
+        contexts = list(_active_contexts)
+    for context in contexts:
+        context.try_shutdown()
     while _retired_participants:
         _delete_participant(_retired_participants.pop())
 
 
-def _atexit_shutdown():
-    """Atexit handler for graceful shutdown."""
-    try:
-        shutdown(force_exit=False)
-    except Exception:
-        pass
-    try:
-        _delete_retired_participants()
-    except Exception:
-        pass
+class Context:
+    """An independent DDS domain and the lifetime of its nodes."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._initialized = False
+        self._shutdown_flag = False
+        self._participant = None
+        self._domain_id = _domain_id_from_env()
+        self._nodes = {}
+        self._entities = {}
+        self._callbacks = []
+
+    def init(self, args=None, *, domain_id: Optional[int] = None):
+        global _atexit_registered
+        with self._lock:
+            if self._initialized:
+                if self._shutdown_flag:
+                    raise RuntimeError("Context is shutting down")
+                return
+            if fastdds is None:
+                raise RuntimeError("Fast DDS Python bindings not found")
+            self._domain_id = _domain_id_from_env() if domain_id is None else _parse_domain_id(domain_id)
+            with _lock:
+                if not _atexit_registered:
+                    atexit.register(_atexit_shutdown)
+                    _atexit_registered = True
+                _active_contexts.add(self)
+            self._shutdown_flag = False
+            self._initialized = True
+
+    def get_participant(self):
+        """Create DDS resources only when a communication endpoint needs them."""
+        with self._lock:
+            if not self.ok():
+                raise RuntimeError("Context not initialized")
+            if self._participant is None:
+                factory = fastdds.DomainParticipantFactory.get_instance()
+                qos = fastdds.DomainParticipantQos()
+                factory.get_default_participant_qos(qos)
+                self._participant = factory.create_participant(self._domain_id, qos)
+                if self._participant is None:
+                    raise RuntimeError("Failed to create DomainParticipant")
+                with _lock:
+                    _native_contexts.add(self)
+            return self._participant
+
+    def get_domain_id(self) -> int:
+        return self._domain_id
+
+    def ok(self) -> bool:
+        return self._initialized and not self._shutdown_flag
+
+    def _track(self, registry, item):
+        with self._lock:
+            if not self.ok():
+                raise RuntimeError("Context not initialized")
+            key = id(item)
+
+            def remove(ref):
+                with self._lock:
+                    if registry.get(key) is ref:
+                        registry.pop(key)
+
+            registry[key] = weakref.ref(item, remove)
+
+    def track_node(self, node):
+        self._track(self._nodes, node)
+
+    def untrack_node(self, node):
+        with self._lock:
+            self._nodes.pop(id(node), None)
+
+    def track_entity(self, entity):
+        self._track(self._entities, entity)
+
+    def untrack_entity(self, entity):
+        with self._lock:
+            self._entities.pop(id(entity), None)
+
+    def on_shutdown(self, callback):
+        if not callable(callback):
+            raise TypeError("Shutdown callback must be callable")
+        with self._lock:
+            if not self._shutdown_flag:
+                self._callbacks.append(callback)
+                return
+        callback()
+
+    def shutdown(self):
+        self.try_shutdown()
+
+    def try_shutdown(self) -> bool:
+        with self._lock:
+            if not self.ok():
+                return False
+            self._shutdown_flag = True
+            nodes, self._nodes = self._nodes, {}
+            entities, self._entities = self._entities, {}
+            callbacks, self._callbacks = self._callbacks, []
+            participant, self._participant = self._participant, None
+
+        # Release the lock before running user callbacks or joining timers.
+        try:
+            for registry, method in ((nodes, "destroy_node"), (entities, "destroy")):
+                for ref in reversed(list(registry.values())):
+                    obj = ref()
+                    if obj is not None:
+                        try:
+                            getattr(obj, method)()
+                        except asyncio.CancelledError:
+                            _logger.debug("Context cleanup cancelled in %s", method)
+                        except Exception:
+                            _logger.exception("Context cleanup failed in %s", method)
+            for callback in callbacks:
+                try:
+                    callback()
+                except asyncio.CancelledError:
+                    _logger.debug("Shutdown callback cancelled")
+                except Exception:
+                    _logger.exception("Shutdown callback failed")
+        finally:
+            with self._lock, _lock:
+                _active_contexts.discard(self)
+                if participant is not None:
+                    from .utils import clear_topic_cache
+                    clear_topic_cache(participant)
+                    _retired_participants.append(participant)
+                    _native_contexts.discard(self)
+                self._initialized = False
+        return True
+
+
+_default_context = Context()
+
+
+def get_default_context() -> Context:
+    return _default_context
+
+
+def init(args=None, *, domain_id: Optional[int] = None):
+    _default_context.init(args=args, domain_id=domain_id)
 
 
 def shutdown(*, force_exit: bool = False):
-    """Shutdown the context.
-    
-    Args:
-        force_exit: If True, use os._exit(0) to bypass Python cleanup and avoid
-                   Fast DDS v3 "double free" errors. Default is False for compatibility.
-    """
-    global _initialized, _shutdown_flag, _participant, _tracked_entities
-    entities_to_destroy = []
-    with _lock:
-        if not _initialized or _shutdown_flag:
-            return
-        
-        # Mark as shutting down first to prevent new operations
-        _shutdown_flag = True
-        
-        # Destroy tracked entities in reverse order (LIFO)
-        # Use weak references to handle already-deleted entities
-        entities_to_destroy = []
-        for entity_ref in reversed(_tracked_entities):
-            entity = entity_ref()
-            if entity is not None:
-                entities_to_destroy.append(entity)
-        _tracked_entities.clear()
-
-    for entity in entities_to_destroy:
-        try:
-            if hasattr(entity, 'destroy'):
-                entity.destroy()
-        except Exception:
-            pass
-
-    with _lock:
-        if _shutdown_flag:
-            participant = _participant
-            try:
-                from .utils import clear_topic_cache
-                clear_topic_cache(participant)
-            except Exception:
-                pass
-            _tracked_entities.clear()
-
-            _participant = None
-            _initialized = False
-            _retire_participant(participant)
-    
-    # If force_exit is requested, use os._exit to bypass Python cleanup
-    # This avoids "double free or corruption (fasttop)" errors in Fast DDS v3
-    if force_exit:
+    stopped = _default_context.try_shutdown()
+    if stopped and force_exit:
         os._exit(0)
 
 
 def try_shutdown():
-    """Attempt to shutdown without force_exit. Safe to call multiple times."""
-    try:
-        shutdown(force_exit=False)
-    except Exception:
-        pass
+    _default_context.try_shutdown()
 
 
 def ok() -> bool:
-    """Return True if context is initialized and not shutting down.
-
-    Lock-free fast path: reads the global flags without lock acquisition.
-    This is safe because both _initialized and _shutdown_flag are only
-    set under lock and Python bool reads are atomic on CPython (GIL).
-    """
-    return _initialized and not _shutdown_flag
+    return _default_context.ok()
 
 
 def is_shutdown() -> bool:
-    """Return True if context is shutting down or has shutdown.
-
-    Lock-free for the same reason as ok().
-    """
-    return _shutdown_flag
+    return _default_context._shutdown_flag
 
 
 def get_participant():
-    """Get the DomainParticipant. Raises RuntimeError if not initialized."""
-    with _lock:
-        if not _initialized:
-            raise RuntimeError("lwrclpy.init() must be called first")
-        return _participant
+    return _default_context.get_participant()
 
 
 def get_domain_id() -> int:
-    """Return the current domain ID."""
-    return _domain
+    return _default_context.get_domain_id()
 
 
 def track_entity(entity: Any):
-    """Track an entity for proper cleanup order during shutdown.
-    
-    Uses weak references to avoid preventing garbage collection.
-    """
-    with _lock:
-        # Use weak reference to avoid preventing garbage collection
-        ref = weakref.ref(entity)
-        _tracked_entities.append(ref)
+    _default_context.track_entity(entity)
 
 
 def untrack_entity(entity: Any):
-    """Remove an entity from tracking (when manually destroyed)."""
-    with _lock:
-        # Remove any weak references to this entity
-        _tracked_entities[:] = [
-            ref for ref in _tracked_entities 
-            if ref() is not None and ref() is not entity
-        ]
-
-
-class Context:
-    """ROS 2 compatible Context class for managing DDS lifecycle.
-    
-    This provides a class-based interface similar to rclpy.Context.
-    Multiple contexts can be created with different domain IDs for
-    isolated communication.
-    """
-    
-    def __init__(self):
-        self._initialized = False
-        self._shutdown_flag = False
-        self._participant = None
-        self._domain_id = 0
-        self._lock = threading.RLock()
-    
-    def init(self, args=None, *, domain_id: Optional[int] = None):
-        """Initialize this context.
-        
-        Args:
-            args: Command line arguments (ignored, for compatibility)
-            domain_id: Optional domain ID for this context
-        """
-        with self._lock:
-            if self._initialized:
-                return
-            
-            if fastdds is None:
-                raise RuntimeError(
-                    "fastdds Python bindings not found.")
-            
-            if domain_id is not None:
-                self._domain_id = _parse_domain_id(domain_id)
-            else:
-                self._domain_id = _domain_id_from_env()
-            
-            factory = fastdds.DomainParticipantFactory.get_instance()
-            pq = fastdds.DomainParticipantQos()
-            factory.get_default_participant_qos(pq)
-            self._participant = factory.create_participant(self._domain_id, pq)
-            
-            if self._participant is None:
-                raise RuntimeError("Failed to create DomainParticipant")
-            
-            self._initialized = True
-            self._shutdown_flag = False
-    
-    def shutdown(self):
-        """Shutdown this context."""
-        with self._lock:
-            if not self._initialized or self._shutdown_flag:
-                return
-            
-            self._shutdown_flag = True
-            try:
-                from .utils import clear_topic_cache
-                clear_topic_cache(self._participant)
-            except Exception:
-                pass
-            _retire_participant(self._participant)
-            self._participant = None
-            self._initialized = False
-    
-    def try_shutdown(self) -> bool:
-        """Attempt to shutdown. Returns True if shutdown happened, False if already shut down."""
-        with self._lock:
-            if not self._initialized or self._shutdown_flag:
-                return False
-            self.shutdown()
-            return True
-    
-    def ok(self) -> bool:
-        """Return True if context is initialized and not shutting down."""
-        with self._lock:
-            return self._initialized and not self._shutdown_flag
-    
-    def get_domain_id(self) -> int:
-        """Return the domain ID for this context."""
-        return self._domain_id
-    
-    def get_participant(self):
-        """Get the DomainParticipant for this context."""
-        with self._lock:
-            if not self._initialized:
-                raise RuntimeError("Context not initialized")
-            return self._participant
+    _default_context.untrack_entity(entity)

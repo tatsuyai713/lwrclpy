@@ -258,6 +258,17 @@ node.destroy_node()
 rclpy.shutdown()
 ```
 
+### 既存コードを移行する場合
+
+- 独立したドメインを使う場合は、初期化したコンテキストを `rclpy.create_node("camera", context=ctx)` に渡します。`ctx.shutdown()` でそのコンテキストのノードも破棄されます。
+- タイマーの予定時刻と実行時刻は、コールバック引数に `rclpy.timer.TimerInfo` の型注釈を付けて取得できます。
+- `Client.call(request, timeout_sec=1.0)` のタイムアウト時は `TimeoutError` を捕捉してください。応答に要求 ID を付けない旧サーバーでは、複数の要求を区別できないときに `RuntimeError` が発生します。
+- 共有メモリと CUDA IPC を使う場合は送受信側を一緒に更新してください。階層のあるトピックの識別方法と、ドメイン別の共有メモリ管理を変更しました。
+- Fast DDS が `WriteParams` に対応している場合、共有メモリの各データは DDS のサンプル ID で照合されます。送受信プロセスは一時ディレクトリを共有してください。送信側が保持する件数は `LWRCLPY_SHM_KEEPALIVE`（既定値 32）です。受信前に保持件数を超えると、メタデータ専用送信では対象フィールドが空になります。
+- タイマーの周期は秒で指定します。`time_since_last_call()` と `time_until_next_call()` の戻り値はナノ秒です。キャンセル中の `time_until_next_call()` は `None` を返します。
+- 時刻の秒とナノ秒は `sec, nsec = stamp.seconds_nanoseconds()` で取得します。異なるクロックの時刻同士は比較・減算できません。
+- `declare_parameters("cam", [("gain", 1)])` は `cam.gain` を宣言します。同名の再宣言や静的パラメーターの型変更は拒否されます。
+
 ### Action Server / Client
 
 ```python

@@ -16,6 +16,7 @@ from ._async import run_coroutine
 from .qos import QoSProfile
 from .message_utils import expose_callable_fields, _buffer_view, _get_value
 from .utils import (
+    TOPIC_PREFIX,
     _matched_handle_count,
     _matched_status_count,
     _pubsub_type_is_plain,
@@ -155,7 +156,7 @@ def _side_channel_matches_payload(msg, field: str, metadata_nbytes: int) -> bool
     """Guard against attaching stale side-channel metadata to a message.
 
     Metadata and payload travel on separate DDS topics with no per-sample
-    correlation, so the only safe cases are: the payload field was cleared by
+    correlation, so first check whether the payload field was cleared by
     the publisher (signal message), or the payload has exactly the announced
     byte length (dual publish).  A differing size means the metadata belongs
     to another sample and must not shadow the real data.
@@ -565,6 +566,7 @@ class _ReaderListener(fastdds.DataReaderListener):
         self._dropped_reschedules = 0
         self._expose_fields = bool(expose_fields)
         self._enqueued_callback_count = 0
+        self._delivered_message_count = 0
         self._batch_callback = bool(batch_callback)
         self._batch_size = max(1, int(batch_size or _MAX_CALLBACKS_PER_DRAIN))
         self._content_filter_predicate = content_filter_predicate
@@ -583,12 +585,12 @@ class _ReaderListener(fastdds.DataReaderListener):
     def set_cuda_attach_fn(self, fn) -> None:
         self._cuda_attach_fn = fn
 
-    def _attach_cuda_ipc(self, data) -> None:
+    def _attach_cuda_ipc(self, data, info) -> None:
         fn = self._cuda_attach_fn
         if fn is None or data is None:
             return
         try:
-            fn(data)
+            fn(data, info)
         except Exception:
             pass
 
@@ -636,7 +638,7 @@ class _ReaderListener(fastdds.DataReaderListener):
                 expose_fn(data)
             except Exception:
                 pass
-        self._attach_cuda_ipc(data)
+        self._attach_cuda_ipc(data, info)
         msg_info = MessageInfo(info) if include_message_info else None
         return data, msg_info
 
@@ -645,11 +647,11 @@ class _ReaderListener(fastdds.DataReaderListener):
         for _ in range(max_count):
             result = self._read_one_from_reader(reader)
             if result is None:
-                break
+                return results, False
             if result is _SKIP_SAMPLE:
                 continue
             results.append(result)
-        return results
+        return results, True
 
     def _take_one_from_reader(self, reader):
         return self._read_or_take_one_from_reader(reader, include_message_info=True)
@@ -679,7 +681,8 @@ class _ReaderListener(fastdds.DataReaderListener):
                     except Exception:
                         loaned.return_loan()
                         return None
-            self._attach_cuda_ipc(sample)
+            if self._cuda_attach_fn is not None:
+                self._attach_cuda_ipc(sample, loaned._native.info(0))
             msg_info = loaned.info(0) if self._with_message_info else None
             self._auto_loan_receive_count += 1
             return sample, msg_info, loaned
@@ -690,19 +693,22 @@ class _ReaderListener(fastdds.DataReaderListener):
     def _loaned_take_many_from_reader(self, reader, max_count: int):
         loan_cls = self._loaned_samples_cls
         if loan_cls is None:
-            return []
+            return [], False
         loaned = _LoanedSamples(loan_cls(), raw_mode=self._raw_mode, expose_fields=self._expose_fields)
         try:
             with self._reader_lock if self._reader_lock is not None else _NullContext():
                 ok = loaned._native.take(reader, max_count)
                 if not ok or len(loaned) <= 0:
                     loaned.return_loan()
-                    return []
+                    return [], False
                 results = []
-                for index in range(len(loaned)):
+                count = len(loaned)
+                for index in range(count):
                     sample = loaned[index]
                     if sample is None:
                         continue
+                    if self._cuda_attach_fn is not None:
+                        self._attach_cuda_ipc(sample, loaned._native.info(index))
                     msg_info = loaned.info(index) if self._with_message_info else None
                     self._auto_loan_receive_count += 1
                     results.append((sample, msg_info, loaned))
@@ -715,16 +721,14 @@ class _ReaderListener(fastdds.DataReaderListener):
                             loaned = activate(loaned)
                         except Exception:
                             loaned.return_loan()
-                            return []
-                        results = [(sample, msg_info, loaned) for sample, msg_info, _old in results]
-            for sample, _msg_info, _loaned in results:
-                self._attach_cuda_ipc(sample)
-            return results
+                            return [], False
+            return results, count >= max_count
         except Exception:
             loaned.return_loan()
-            return []
+            return [], False
 
     def _invoke_user_callback(self, data, msg_info):
+        self._delivered_message_count += len(data) if self._batch_callback else 1
         if self._with_message_info:
             result = self._user_cb(data, msg_info)
         else:
@@ -732,137 +736,83 @@ class _ReaderListener(fastdds.DataReaderListener):
         if inspect.iscoroutine(result):
             run_coroutine(result)
 
-    def _enqueue_user_callback(self, data, msg_info, loaned: Optional[_LoanedSamples] = None):
+    def _matches_filter(self, data):
         predicate = self._content_filter_predicate
-        if predicate is not None:
-            try:
-                if not predicate(data):
-                    if loaned is not None:
-                        loaned.return_loan()
-                    return
-            except Exception:
-                if loaned is not None:
-                    loaned.return_loan()
-                return
-        if loaned is not None:
-            if self._with_message_info:
-                def callback_with_loan(_msg=None, listener=self, user_cb=self._user_cb, sample=data, info=msg_info, samples=loaned):
-                    try:
-                        if not listener._is_closed():
-                            result = user_cb(sample, info)
-                            if inspect.iscoroutine(result):
-                                run_coroutine(result)
-                    finally:
-                        samples.return_loan()
-            else:
-                def callback_with_loan(_msg=None, listener=self, user_cb=self._user_cb, sample=data, samples=loaned):
-                    try:
-                        if not listener._is_closed():
-                            result = user_cb(sample)
-                            if inspect.iscoroutine(result):
-                                run_coroutine(result)
-                    finally:
-                        samples.return_loan()
+        if predicate is None:
+            return True
+        try:
+            return bool(predicate(data))
+        except Exception:
+            return False
 
-            # Release the reader loan if a bounded node queue drops this
-            # callback before it runs; otherwise the loan leaks forever.
-            callback_with_loan._lwrclpy_on_dropped = loaned.return_loan
-            try:
-                self._enqueue_cb(callback_with_loan, None)
-                self._enqueued_callback_count += 1
-            except Exception:
+    def _enqueue_user_callback(self, data, msg_info, loaned: Optional[_LoanedSamples] = None):
+        if not self._matches_filter(data):
+            if loaned is not None:
                 loaned.return_loan()
             return
 
-        if self._with_message_info:
-            def callback_with_info(_msg=None, listener=self, user_cb=self._user_cb, sample=data, info=msg_info):
-                if listener._is_closed():
-                    return
-                result = user_cb(sample, info)
-                if inspect.iscoroutine(result):
-                    run_coroutine(result)
+        def callback(_msg=None):
+            try:
+                if not self._is_closed():
+                    self._invoke_user_callback(data, msg_info)
+            finally:
+                if loaned is not None:
+                    loaned.return_loan()
 
-            callback = callback_with_info
-        else:
-            def callback(_msg=None, listener=self, user_cb=self._user_cb, sample=data):
-                if listener._is_closed():
-                    return
-                result = user_cb(sample)
-                if inspect.iscoroutine(result):
-                    run_coroutine(result)
-
-        self._enqueue_cb(callback, None)
-        self._enqueued_callback_count += 1
+        if loaned is not None:
+            callback._lwrclpy_on_dropped = loaned.return_loan
+        try:
+            self._enqueue_cb(callback, None)
+            self._enqueued_callback_count += 1
+        except Exception:
+            if loaned is None:
+                raise
+            loaned.return_loan()
 
     def _enqueue_user_batch_callback(self, items):
         if not items:
             return
-        predicate = self._content_filter_predicate
-        if predicate is not None:
-            filtered = []
-            rejected_loans = []
-            for item in items:
-                try:
-                    if predicate(item[0]):
-                        filtered.append(item)
-                    elif len(item) == 3 and item[2] is not None and item[2] not in rejected_loans:
-                        rejected_loans.append(item[2])
-                except Exception:
-                    if len(item) == 3 and item[2] is not None and item[2] not in rejected_loans:
-                        rejected_loans.append(item[2])
-            for samples in rejected_loans:
-                samples.return_loan()
-            items = filtered
-            if not items:
-                return
-        loans = []
-        if self._with_message_info:
-            messages = []
-            infos = []
-            for item in items:
-                data, msg_info = item[:2]
-                messages.append(data)
-                infos.append(msg_info)
-                if len(item) == 3 and item[2] is not None and item[2] not in loans:
-                    loans.append(item[2])
+        # A single DDS loan may contain both accepted and rejected samples.
+        # Keep it alive until the last accepted sample has been delivered.
+        loans = {}
+        rejected = {}
+        messages = []
+        infos = [] if self._with_message_info else None
+        for item in items:
+            data, info = item[:2]
+            loan = item[2] if len(item) == 3 else None
+            if not self._matches_filter(data):
+                if loan is not None:
+                    rejected[id(loan)] = loan
+                continue
+            if loan is not None:
+                loans[id(loan)] = loan
+            messages.append(data)
+            if infos is not None:
+                infos.append(info)
+        for key, loan in rejected.items():
+            if key not in loans:
+                loan.return_loan()
+        if not messages:
+            return
 
-            def callback_batch(_msg=None, listener=self, user_cb=self._user_cb, payload=messages, info_payload=infos, loaned=tuple(loans)):
-                try:
-                    if not listener._is_closed():
-                        result = user_cb(payload, info_payload)
-                        if inspect.iscoroutine(result):
-                            run_coroutine(result)
-                finally:
-                    for samples in loaned:
-                        samples.return_loan()
-        else:
-            batch = []
-            for item in items:
-                batch.append(item[0])
-                if len(item) == 3 and item[2] is not None and item[2] not in loans:
-                    loans.append(item[2])
+        def release_batch():
+            for loan in loans.values():
+                loan.return_loan()
 
-            def callback_batch(_msg=None, listener=self, user_cb=self._user_cb, payload=batch, loaned=tuple(loans)):
-                try:
-                    if not listener._is_closed():
-                        result = user_cb(payload)
-                        if inspect.iscoroutine(result):
-                            run_coroutine(result)
-                finally:
-                    for samples in loaned:
-                        samples.return_loan()
+        def callback_batch(_msg=None):
+            try:
+                if not self._is_closed():
+                    self._invoke_user_callback(messages, infos)
+            finally:
+                release_batch()
 
-        def _release_dropped_batch(loaned=tuple(loans)):
-            for samples in loaned:
-                samples.return_loan()
-
-        callback_batch._lwrclpy_on_dropped = _release_dropped_batch
+        callback_batch._lwrclpy_on_dropped = release_batch
         try:
             self._enqueue_cb(callback_batch, None)
             self._enqueued_callback_count += 1
         except Exception:
-            for samples in loans:
-                samples.return_loan()
+            release_batch()
 
     def _drain_reader_callbacks(self, reader):
         if self._is_closed():
@@ -872,17 +822,15 @@ class _ReaderListener(fastdds.DataReaderListener):
             if self._batch_callback:
                 limit = min(_MAX_CALLBACKS_PER_DRAIN, self._batch_size)
                 if self._auto_loan_receive:
-                    items = self._loaned_take_many_from_reader(reader, limit)
+                    items, hit_drain_limit = self._loaned_take_many_from_reader(reader, limit)
                 elif self._reader_lock is not None:
                     with self._reader_lock:
-                        items = self._read_many_from_reader(reader, limit)
+                        items, hit_drain_limit = self._read_many_from_reader(reader, limit)
                 else:
-                    items = self._read_many_from_reader(reader, limit)
+                    items, hit_drain_limit = self._read_many_from_reader(reader, limit)
                 self._enqueue_user_batch_callback(items)
-                hit_drain_limit = len(items) >= limit
             else:
                 if self._auto_loan_receive:
-                    count = 0
                     for _ in range(_MAX_CALLBACKS_PER_DRAIN):
                         result = self._loaned_take_one_from_reader(reader)
                         if result is None:
@@ -891,17 +839,16 @@ class _ReaderListener(fastdds.DataReaderListener):
                             continue
                         data, msg_info, loaned = result
                         self._enqueue_user_callback(data, msg_info, loaned)
-                        count += 1
-                    hit_drain_limit = count >= _MAX_CALLBACKS_PER_DRAIN
+                    else:
+                        hit_drain_limit = True
                 else:
                     if self._reader_lock is not None:
                         with self._reader_lock:
-                            items = self._read_many_from_reader(reader, _MAX_CALLBACKS_PER_DRAIN)
+                            items, hit_drain_limit = self._read_many_from_reader(reader, _MAX_CALLBACKS_PER_DRAIN)
                     else:
-                        items = self._read_many_from_reader(reader, _MAX_CALLBACKS_PER_DRAIN)
+                        items, hit_drain_limit = self._read_many_from_reader(reader, _MAX_CALLBACKS_PER_DRAIN)
                     for data, msg_info in items:
                         self._enqueue_user_callback(data, msg_info, None)
-                    hit_drain_limit = len(items) >= _MAX_CALLBACKS_PER_DRAIN
         finally:
             schedule_again = False
             with self._pending_lock:
@@ -953,14 +900,14 @@ def _callback_accepts_message_info(callback) -> bool:
         sig = inspect.signature(callback)
     except Exception:
         return False
-    params = list(sig.parameters.values())
-    if any(param.kind == param.VAR_POSITIONAL for param in params):
+    # rclpy prefers one argument when both signatures are possible. A
+    # default argument often captures a topic or some user-defined state.
+    try:
+        sig.bind(object())
+        return False
+    except TypeError:
+        sig.bind(object(), object())
         return True
-    positional = [
-        param for param in params
-        if param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD)
-    ]
-    return len(positional) >= 2
 
 
 class _NullContext:
@@ -993,7 +940,6 @@ class Subscription:
         self._qos_overriding_options = qos_overriding_options
         self._content_filter_options = content_filter_options
         self._content_filter_predicate = _make_content_filter_predicate(content_filter_options)
-        self._message_count = 0
         self._take_count = 0
         self._stats_started_at = time.monotonic()
         self._reader_lock = threading.Lock()
@@ -1002,6 +948,24 @@ class Subscription:
         self._active_loans = 0
         self._active_loan_objects = weakref.WeakSet()
         self._destroy_loan_timeout = float(os.environ.get("LWRCLPY_DESTROY_LOAN_TIMEOUT", "1.0"))
+
+        self._loaned_samples_cls_value = _resolve_loaned_samples_cls(msg_module, msg_ctor)
+
+        # Listener enqueue to executor queue
+        self._listener = _ReaderListener(
+            enqueue_cb,
+            callback,
+            msg_ctor,
+            raw_mode=raw,
+            reader_lock=self._reader_lock,
+            loaned_samples_cls=self._loaned_samples_cls_value,
+            auto_loan_receive=False,
+            loan_activate_fn=self._activate_loaned_samples,
+            expose_fields=expose_fields,
+            batch_callback=batch_callback,
+            batch_size=batch_size,
+            content_filter_predicate=self._content_filter_predicate,
+        )
 
         # Create Subscriber
         sub_qos = fastdds.SubscriberQos()
@@ -1020,23 +984,6 @@ class Subscription:
             and _force_data_sharing_on_reader(rq)
         )
         self._is_fixed_size_type = _pubsub_type_is_plain(pubsub_cls)
-        self._loaned_samples_cls_value = _resolve_loaned_samples_cls(msg_module, msg_ctor)
-
-        # Listener enqueue to executor queue
-        self._listener = _ReaderListener(
-            enqueue_cb,
-            callback,
-            msg_ctor,
-            raw_mode=raw,
-            reader_lock=self._reader_lock,
-            loaned_samples_cls=self._loaned_samples_cls_value,
-            auto_loan_receive=False,
-            loan_activate_fn=self._activate_loaned_samples,
-            expose_fields=expose_fields,
-            batch_callback=batch_callback,
-            batch_size=batch_size,
-            content_filter_predicate=self._content_filter_predicate,
-        )
 
         # Create DataReader with listener
         reader = None
@@ -1104,16 +1051,33 @@ class Subscription:
         loaned._release_cb = release_loan
         return loaned
 
+    @property
+    def topic_name(self) -> str:
+        """Fully qualified ROS topic name without the DDS transport prefix."""
+        name = self.get_topic_name()
+        if not getattr(self._qos_profile, "avoid_ros_namespace_conventions", False):
+            name = name.removeprefix(TOPIC_PREFIX)
+        return "/" + name.lstrip("/")
+
+    @property
+    def msg_type(self):
+        return self._msg_ctor
+
+    @property
+    def qos_profile(self) -> QoSProfile:
+        return self._qos_profile
+
     def _set_cuda_ipc_topic(self, topic_name: str) -> None:
         self._cuda_ipc_topic_name = topic_name
         self._listener.set_cuda_attach_fn(self._attach_latest_cuda_ipc)
 
-    def _set_shared_memory_topic(self, topic_name: str) -> None:
+    def _set_shared_memory_topic(self, topic_name: str, *, domain_id=0) -> None:
+        self._shm_domain_id = domain_id
         self._shm_topic_name = topic_name
         self._listener.set_cuda_attach_fn(self._attach_latest_side_channels)
         try:
             from .shared_memory import register_local_shared_memory_subscriber
-            self._shm_local_registration = register_local_shared_memory_subscriber(topic_name)
+            self._shm_local_registration = register_local_shared_memory_subscriber(topic_name, domain_id=domain_id)
         except Exception:
             self._shm_local_registration = None
 
@@ -1127,14 +1091,17 @@ class Subscription:
             return
         self._cuda_ipc_latest_by_field[metadata.field] = metadata
 
-    def _attach_latest_cuda_ipc(self, msg) -> None:
+    def _attach_latest_cuda_ipc(self, msg, info=None) -> None:
         if not self._cuda_ipc_latest_by_field:
             return
         try:
-            from .cuda_ipc import attach_cuda_buffer
+            from .cuda_ipc import attach_cuda_buffer, payload_checksum
             for metadata in tuple(self._cuda_ipc_latest_by_field.values()):
                 if not _side_channel_matches_payload(msg, metadata.field, metadata.nbytes):
                     continue
+                if _field_payload_nbytes(msg, metadata.field):
+                    if metadata.payload_crc32 is None or metadata.payload_crc32 != payload_checksum(msg, metadata.field):
+                        continue
                 attach_cuda_buffer(msg, metadata)
         except Exception:
             pass
@@ -1144,6 +1111,8 @@ class Subscription:
             from .shared_memory import SharedMemoryMetadata, local_host_id
             metadata = SharedMemoryMetadata.from_json(metadata_text)
         except Exception:
+            return
+        if metadata.correlated:
             return
         if self._shm_topic_name and metadata.topic != self._shm_topic_name:
             return
@@ -1155,24 +1124,49 @@ class Subscription:
         if not self._shm_latest_by_field and not self._shm_topic_name:
             return
         try:
-            from .shared_memory import attach_shared_memory_buffer
             metadata_items = dict(self._shm_latest_by_field)
             if self._shm_topic_name:
                 from .shared_memory import read_latest_metadata
                 for field in self._shm_auto_fields:
-                    if field not in metadata_items:
-                        metadata = read_latest_metadata(self._shm_topic_name, field)
-                        if metadata is not None:
+                    if not hasattr(msg, field):
+                        continue
+                    # take() can run without spinning the metadata subscription.
+                    # Recheck the local record for each empty signal in that case.
+                    cached = metadata_items.get(field)
+                    if cached is None or _field_payload_nbytes(msg, field) == 0:
+                        metadata = read_latest_metadata(
+                            self._shm_topic_name, field, domain_id=self._shm_domain_id
+                        )
+                        if metadata is not None and (cached is None or metadata.created_ns >= cached.created_ns):
                             metadata_items[field] = metadata
-                            self._shm_latest_by_field[field] = metadata
             for metadata in tuple(metadata_items.values()):
-                if not _side_channel_matches_payload(msg, metadata.field, metadata.nbytes):
-                    continue
-                attach_shared_memory_buffer(msg, metadata)
+                self._attach_shared_memory_sample(msg, metadata)
         except Exception:
             pass
 
-    def _attach_latest_side_channels(self, msg) -> None:
+    @staticmethod
+    def _attach_shared_memory_sample(msg, metadata):
+        from .shared_memory import attach_shared_memory_buffer
+
+        size = _field_payload_nbytes(msg, metadata.field)
+        if size == 0:
+            attach_shared_memory_buffer(msg, metadata)
+        elif size == metadata.nbytes:
+            # A previous sample can have exactly the same size.
+            expected = _get_value(msg, metadata.field)
+            if expected is not None:
+                attach_shared_memory_buffer(msg, metadata, expected_payload=expected)
+
+    def _attach_latest_side_channels(self, msg, info=None) -> None:
+        if info is not None and self._shm_topic_name:
+            related = _sample_info_attr(info, "related_sample_identity")
+            if related is not None and related != fastdds.SampleIdentity.unknown():
+                # Never substitute the latest payload for an expired sample.
+                from .shared_memory import read_sample_metadata
+                metadata = read_sample_metadata(self._shm_topic_name, related, self._shm_domain_id)
+                if metadata is not None:
+                    self._attach_shared_memory_sample(msg, metadata)
+                return
         self._attach_latest_cuda_ipc(msg)
         self._attach_latest_shared_memory(msg)
 
@@ -1195,8 +1189,8 @@ class Subscription:
                     break
                 if result is _SKIP_SAMPLE:
                     continue
-                results.append(result)
-        self._message_count += len(results)
+                if self._listener._matches_filter(result[0]):
+                    results.append(result)
         self._take_count += len(results)
         
         return results
@@ -1282,9 +1276,9 @@ class Subscription:
     @property
     def performance_stats(self) -> dict[str, object]:
         elapsed = max(1e-9, time.monotonic() - self._stats_started_at)
-        delivered = self._take_count + self._listener.enqueued_callback_count
+        delivered = self._take_count + self._listener._delivered_message_count
         return {
-            "message_count": self._message_count,
+            "message_count": delivered,
             "take_count": self._take_count,
             "enqueued_callback_count": self._listener.enqueued_callback_count,
             "delivered_rate_hz": delivered / elapsed,
@@ -1299,12 +1293,12 @@ class Subscription:
         }
 
     def reset_performance_stats(self) -> None:
-        self._message_count = 0
         self._take_count = 0
         self._stats_started_at = time.monotonic()
         self._listener._auto_loan_receive_count = 0
         self._listener._dropped_reschedules = 0
         self._listener._enqueued_callback_count = 0
+        self._listener._delivered_message_count = 0
 
     def destroy(self) -> None:
         """Destroy the Fast DDS DataReader and Subscriber owned by this object."""

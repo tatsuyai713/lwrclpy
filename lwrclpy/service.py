@@ -1,4 +1,4 @@
-import logging
+import inspect
 import threading
 
 from ._callback_queue import CallbackQueue
@@ -6,25 +6,32 @@ from .publisher import Publisher
 from .subscription import Subscription
 from .qos import QoSProfile
 from .typesupport import RegisteredType
-from .utils import resolve_service_type, service_topics
-from .utils import get_or_create_topic
+from .utils import get_or_create_topic, resolve_service_type, service_topics
 from .context import get_participant, track_entity, untrack_entity
 
 
-_logger = logging.getLogger(__name__)
+class _ServicePublisher(Publisher):
+    publish_sample = Publisher._publish_sample
 
 
 class Service:
     """Best-effort rclpy-like Service (one callback per request)."""
 
-    def __init__(self, service_type, service_name: str, callback, qos_profile: QoSProfile, topic_prefix: str = "", *, enqueue_cb=None):
-        self._participant = get_participant()
+    def __init__(
+        self, service_type, service_name: str, callback, qos_profile: QoSProfile,
+        topic_prefix: str = "", *, enqueue_cb=None, context=None,
+    ):
+        self._context = context
+        self._participant = context.get_participant() if context is not None else get_participant()
+        self.srv_type = service_type
+        self.srv_name = service_name
+        self.qos_profile = qos_profile
         self._service_type = service_type
         self._service_name = service_name
-        self._callback = callback
+        if not callable(callback):
+            raise TypeError("Service callback must be callable")
+        self.callback = callback
         self._prefix = topic_prefix
-        self._callback_queue = None if enqueue_cb is not None else CallbackQueue()
-        self._enqueue_cb = enqueue_cb or self._callback_queue.enqueue
         self._destroyed = False
         self._lock = threading.Lock()
 
@@ -33,55 +40,75 @@ class Service:
         self._response_cls = res_cls
 
         # Register types
-        self._req_type_name = RegisteredType(req_cls).register()
-        self._res_type_name = RegisteredType(res_cls).register()
+        self._req_type_name = RegisteredType(req_cls).register(self._participant)
+        self._res_type_name = RegisteredType(res_cls).register(self._participant)
 
         req_topic, res_topic = service_topics(service_name, topic_prefix)
 
-        self._response_pub = Publisher(
+        self._response_pub = _ServicePublisher(
             self._participant,
             self._make_topic(res_topic, self._res_type_name),
             qos_profile,
             msg_ctor=self._response_cls,
         )
 
-        def _on_request(msg):
-            with self._lock:
-                if self._destroyed:
-                    return
-            response = self._response_cls()
-            try:
-                ret = self._callback(msg, response)
-                if ret is not None:
-                    response = ret
-            except Exception:
-                _logger.exception("Service callback failed for %s", self._service_name)
-            with self._lock:
-                if self._destroyed:
-                    return
-                publisher = self._response_pub
-            if publisher is None:
-                return
-            try:
-                publisher.publish(response)
-            except Exception:
-                _logger.debug(
-                    "Service response publish skipped for %s during shutdown",
-                    self._service_name,
-                    exc_info=True,
-                )
+        self._callback_queue = None if enqueue_cb is not None else CallbackQueue()
+        self._enqueue_cb = enqueue_cb if enqueue_cb is not None else self._callback_queue.enqueue
+        try:
+            self._request_sub = Subscription(
+                self._participant,
+                self._make_topic(req_topic, self._req_type_name),
+                qos_profile,
+                self._on_request,
+                self._request_cls,
+                enqueue_cb=self._enqueue_cb,
+            )
+        except Exception:
+            self._response_pub.destroy()
+            if self._callback_queue is not None:
+                self._callback_queue.close()
+            raise
 
-        self._request_sub = Subscription(
-            self._participant,
-            self._make_topic(req_topic, self._req_type_name),
-            qos_profile,
-            _on_request,
-            self._request_cls,
-            enqueue_cb=self._enqueue_cb,
-        )
-        
         # Track for proper cleanup
-        track_entity(self)
+        if context is None:
+            track_entity(self)
+        else:
+            context.track_entity(self)
+
+    def _on_request(self, msg, info):
+        with self._lock:
+            if self._destroyed or (self._context is not None and not self._context.ok()):
+                return
+        response = self._response_cls()
+        result = self.callback(msg, response)
+        if inspect.isawaitable(result):
+            async def finish():
+                value = await result
+                self.send_response(response if value is None else value, info)
+            # The subscription dispatcher runs coroutine callbacks.
+            return finish()
+        self.send_response(response if result is None else result, info)
+
+    def send_response(self, response, header):
+        if not isinstance(response, self._response_cls):
+            raise TypeError(f"Expected {self._response_cls}, got {type(response)}")
+        with self._lock:
+            if self._destroyed or (self._context is not None and not self._context.ok()):
+                return
+            publisher = self._response_pub
+        if not hasattr(header, "sample_identity"):
+            raise TypeError("Expected a service request header with a sample identity")
+        publisher.publish_sample(response, header.sample_identity)
+
+    @property
+    def service_name(self):
+        return self._service_name
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.destroy()
 
     def _make_topic(self, name: str, type_name: str):
         topic_obj, _ = get_or_create_topic(self._participant, name, type_name)
@@ -95,7 +122,10 @@ class Service:
             self._destroyed = True
 
         # Untrack from global cleanup
-        untrack_entity(self)
+        if self._context is None:
+            untrack_entity(self)
+        else:
+            self._context.untrack_entity(self)
         
         # Destroy subscription first (stop receiving requests)
         if hasattr(self, '_request_sub') and self._request_sub:

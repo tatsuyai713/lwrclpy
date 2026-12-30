@@ -10,9 +10,12 @@ import threading
 import time
 import uuid
 import ctypes
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
+from functools import lru_cache
 from multiprocessing import shared_memory
 from typing import Any
+
+from .utils import metadata_topic_key
 
 
 _SHM_ATTR = "_lwrclpy_shared_memory_buffers"
@@ -116,6 +119,7 @@ def local_host_id() -> str:
     return _host_id_cache
 
 
+@lru_cache(maxsize=512)
 def _sanitize_topic_name(topic_name: str) -> str:
     return "".join(ch if ch.isalnum() else "_" for ch in topic_name).strip("_") or "root"
 
@@ -123,7 +127,7 @@ def _sanitize_topic_name(topic_name: str) -> str:
 def shared_memory_metadata_topic(topic_name: str) -> str:
     """Return the hidden DDS topic name for CPU shared-memory metadata."""
 
-    return f"rt/_lwrclpy/shm/{_sanitize_topic_name(topic_name)}"
+    return f"rt/_lwrclpy/shm/{metadata_topic_key(topic_name)}"
 
 
 @dataclass(slots=True)
@@ -137,9 +141,10 @@ class SharedMemoryMetadata:
     created_ns: int
     host_id: str = ""
     sequence_number: int = 0
+    correlated: bool = False
 
     def to_json(self) -> str:
-        return json.dumps(asdict(self), separators=(",", ":"))
+        return json.dumps({key: getattr(self, key) for key in self.__slots__}, separators=(",", ":"))
 
     @classmethod
     def from_json(cls, text: str) -> "SharedMemoryMetadata":
@@ -154,35 +159,72 @@ class SharedMemoryMetadata:
             created_ns=int(data.get("created_ns", 0)),
             host_id=str(data.get("host_id", "")),
             sequence_number=int(data.get("sequence_number", 0)),
+            correlated=bool(data.get("correlated", False)),
         )
 
 
-def _registration_dir(topic: str) -> str:
-    return os.path.join(tempfile.gettempdir(), "lwrclpy_shm_subscribers", _sanitize_topic_name(topic))
+def _registration_dir(topic: str, domain_id: int = 0) -> str:
+    base = os.path.join(tempfile.gettempdir(), "lwrclpy_shm_subscribers")
+    if domain_id:
+        base = os.path.join(base, f"domain_{int(domain_id)}")
+    return os.path.join(base, _sanitize_topic_name(topic))
 
 
-def _metadata_dir(topic: str) -> str:
-    return os.path.join(tempfile.gettempdir(), "lwrclpy_shm_metadata", _sanitize_topic_name(topic))
+def _metadata_dir(topic: str, domain_id: int = 0) -> str:
+    base = os.path.join(tempfile.gettempdir(), "lwrclpy_shm_metadata")
+    if domain_id:
+        base = os.path.join(base, f"domain_{int(domain_id)}")
+    return os.path.join(base, _sanitize_topic_name(topic))
 
 
-def write_latest_metadata(metadata: SharedMemoryMetadata) -> None:
-    directory = _metadata_dir(metadata.topic)
+def sample_key(identity) -> str:
+    """Use both parts of a DDS SampleIdentity. Writers have independent counters."""
+    guid = bytes(identity.writer_guid().get_instance_handle().value)
+    sequence = identity.sequence_number().to64long()
+    if not any(guid) or sequence <= 0:
+        raise ValueError("DDS returned an unknown sample identity")
+    return f"{guid.hex()}-{sequence}"
+
+
+def _write_metadata(metadata, domain_id, filename, serialized):
+    directory = _metadata_dir(metadata.topic, domain_id)
     os.makedirs(directory, exist_ok=True)
-    path = os.path.join(directory, f"{_sanitize_topic_name(metadata.field)}.json")
+    path = os.path.join(directory, filename)
     tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write(metadata.to_json())
-    os.replace(tmp_path, path)
+    try:
+        with open(tmp_path, "x", encoding="utf-8") as f:
+            f.write(serialized)
+        os.replace(tmp_path, path)
+    except OSError:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return path
 
 
-def read_latest_metadata(topic: str, field: str) -> SharedMemoryMetadata | None:
-    path = os.path.join(_metadata_dir(topic), f"{_sanitize_topic_name(field)}.json")
+def write_latest_metadata(metadata: SharedMemoryMetadata, *, domain_id: int = 0) -> None:
+    _write_metadata(metadata, domain_id, f"{_sanitize_topic_name(metadata.field)}.json", metadata.to_json())
+
+
+def read_latest_metadata(topic: str, field: str, *, domain_id: int = 0) -> SharedMemoryMetadata | None:
+    path = os.path.join(_metadata_dir(topic, domain_id), f"{_sanitize_topic_name(field)}.json")
+    return _read_metadata(path, topic, field)
+
+
+def read_sample_metadata(topic, identity, domain_id):
+    path = os.path.join(_metadata_dir(topic, domain_id), f"sample-{sample_key(identity)}.json")
+    return _read_metadata(path, topic, None)
+
+
+def _read_metadata(path, topic, field):
     try:
         with open(path, "r", encoding="utf-8") as f:
             metadata = SharedMemoryMetadata.from_json(f.read())
     except Exception:
         return None
-    if metadata.topic != topic or metadata.field != field:
+    if metadata.topic != topic or (field is not None and metadata.field != field):
         return None
     if metadata.host_id and metadata.host_id != local_host_id():
         return None
@@ -196,8 +238,8 @@ def read_latest_metadata(topic: str, field: str) -> SharedMemoryMetadata | None:
 class LocalSharedMemoryRegistration:
     __slots__ = ("path", "_closed", "_lock")
 
-    def __init__(self, topic: str):
-        directory = _registration_dir(topic)
+    def __init__(self, topic: str, *, domain_id: int = 0):
+        directory = _registration_dir(topic, domain_id)
         os.makedirs(directory, exist_ok=True)
         self.path = os.path.join(directory, f"{os.getpid()}-{uuid.uuid4().hex}")
         with open(self.path, "w", encoding="ascii") as f:
@@ -224,15 +266,15 @@ class LocalSharedMemoryRegistration:
             pass
 
 
-def register_local_shared_memory_subscriber(topic: str) -> LocalSharedMemoryRegistration | None:
+def register_local_shared_memory_subscriber(topic: str, *, domain_id: int = 0) -> LocalSharedMemoryRegistration | None:
     try:
-        return LocalSharedMemoryRegistration(topic)
+        return LocalSharedMemoryRegistration(topic, domain_id=domain_id)
     except Exception:
         return None
 
 
-def count_local_shared_memory_subscribers(topic: str) -> int:
-    directory = _registration_dir(topic)
+def count_local_shared_memory_subscribers(topic: str, *, domain_id: int = 0) -> int:
+    directory = _registration_dir(topic, domain_id)
     try:
         names = os.listdir(directory)
     except Exception:
@@ -363,13 +405,21 @@ class _SharedMemoryFieldProxy:
 class SharedMemoryAllocation:
     """Publisher-side allocation kept alive while subscribers may open it."""
 
-    __slots__ = ("metadata", "_shm", "_closed", "_lock")
+    __slots__ = ("metadata", "_shm", "_closed", "_lock", "_record", "params")
 
     def __init__(self, metadata: SharedMemoryMetadata, shm: shared_memory.SharedMemory):
         self.metadata = metadata
         self._shm = shm
         self._closed = False
+        self._record = None
+        self.params = None
         self._lock = threading.Lock()
+
+    def bind_sample(self, params, domain_id, serialized):
+        key = sample_key(params.sample_identity())
+        self._record = _write_metadata(self.metadata, domain_id, f"sample-{key}.json", serialized)
+        # Keep the owner of the borrowed SampleIdentity alive through write().
+        self.params = params
 
     @property
     def name(self) -> str:
@@ -385,6 +435,11 @@ class SharedMemoryAllocation:
         except Exception:
             pass
         if unlink:
+            if self._record:
+                try:
+                    os.unlink(self._record)
+                except OSError:
+                    pass
             try:
                 self._shm.unlink()
             except FileNotFoundError:
@@ -445,7 +500,38 @@ def export_shared_memory_metadata(
     return SharedMemoryAllocation(metadata, shm)
 
 
-def attach_shared_memory_buffer(msg: Any, metadata: SharedMemoryMetadata) -> bool:
+def _same_payload(expected: memoryview, actual: memoryview) -> bool:
+    """Compare all bytes, bounding temporary storage even for large images."""
+    if expected.nbytes != actual.nbytes:
+        return False
+    expected = expected.cast("B")
+    if actual.nbytes < 1024:
+        return expected == actual
+    # memoryview equality checks one element at a time. bytearray on the
+    # left uses a native bulk comparison against a contiguous buffer.
+    chunk = 64 * 1024
+    for offset in range(0, actual.nbytes, chunk):
+        end = offset + chunk
+        if bytearray(expected[offset:end]) != actual[offset:end]:
+            return False
+    return True
+
+
+def attach_shared_memory_buffer(
+    msg: Any, metadata: SharedMemoryMetadata, *, expected_payload: Any = None
+) -> bool:
+    buffer = SharedMemoryBuffer(metadata)
+    try:
+        with buffer.open_memoryview() as view:
+            if view.nbytes != metadata.nbytes:
+                return False
+            if expected_payload is not None:
+                from .message_utils import _buffer_view
+                expected = _buffer_view(expected_payload)
+                if expected is None or not _same_payload(expected, view):
+                    return False
+    except (OSError, TypeError, ValueError, BufferError):
+        return False
     buffers = getattr(msg, _SHM_ATTR, None)
     if buffers is None:
         buffers = {}
@@ -457,23 +543,17 @@ def attach_shared_memory_buffer(msg: Any, metadata: SharedMemoryMetadata) -> boo
                 continue
         else:
             return False
-    buffer = SharedMemoryBuffer(metadata)
     buffers[metadata.field] = buffer
     try:
-        view = buffer.open_memoryview()
+        from .message_utils import _shadow_attr
+        proxy = _SharedMemoryFieldProxy(buffer)
+        _shadow_attr(msg, metadata.field, proxy)
+        _shadow_attr(msg, f"_lwrclpy_{metadata.field}_memoryview", proxy.memoryview)
+        _shadow_attr(msg, f"_lwrclpy_{metadata.field}_bytes", proxy.tobytes)
+        _shadow_attr(msg, f"_lwrclpy_{metadata.field}_nbytes", lambda: buffer.nbytes)
+        _shadow_attr(msg, f"_lwrclpy_{metadata.field}_size", lambda: buffer.nbytes)
     except Exception:
-        view = None
-    if view is not None:
-        try:
-            from .message_utils import _shadow_attr
-            proxy = _SharedMemoryFieldProxy(buffer)
-            _shadow_attr(msg, metadata.field, proxy)
-            _shadow_attr(msg, f"_lwrclpy_{metadata.field}_memoryview", proxy.memoryview)
-            _shadow_attr(msg, f"_lwrclpy_{metadata.field}_bytes", proxy.tobytes)
-            _shadow_attr(msg, f"_lwrclpy_{metadata.field}_nbytes", lambda: buffer.nbytes)
-            _shadow_attr(msg, f"_lwrclpy_{metadata.field}_size", lambda: buffer.nbytes)
-        except Exception:
-            pass
+        pass
     return True
 
 
